@@ -391,6 +391,224 @@ class BridgeUnitTests(unittest.TestCase):
         self.assertEqual(len(self._cli_calls()), 1)
         self.assertTrue((self.root / "dedup/auto-rt-1.json").exists())
 
+    def test_restart_preserves_conflicting_delivery_evidence(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        evidence = {}
+        for index, folder in enumerate(("sent/payloads", "inbox/done", "inbox/in_flight", "sending")):
+            tid = f"collision-{index}"
+            self.bridge.submit_task(pair_id="p1", message="work", task_id=tid)
+            pending = self.root / "inbox" / f"{tid}.task.json"
+            suffix = ".task.json" if folder.startswith("inbox") else ".json"
+            other = self.root / folder / (tid + suffix)
+            other.write_bytes(pending.read_bytes())
+            for path in (pending, other):
+                evidence[path] = path.read_bytes()
+        self.bridge.scan(recover=True)
+        self.bridge.scan()
+        self.assertFalse(self.ax.injected_prompts)
+        self.assertFalse(self._cli_calls())
+        for path, content in evidence.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_reject_preserves_unpublished_and_conflicting_requests(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        cfg = self.bridge.config()
+        for tid in ("unpublished", "dedup-copy", "committed", "collision"):
+            self._send_t3("p1", tid)
+            path = self.root / "inbox" / f"{tid}.task.json"
+            path.write_bytes(b"invalid")
+            if tid == "unpublished":
+                with self.bridge.ledger_tx() as ledger:
+                    ledger["dispatches"][tid]["published"] = False
+            elif tid == "committed":
+                with self.bridge.ledger_tx() as ledger:
+                    ledger["tasks"][tid] = {"status": "sent", "pairId": "foreign"}
+            else:
+                (self.root / "dedup" / f"{tid}.json").write_bytes(b"copy")
+            self.bridge._reject_inbox_task(path, tid, "invalid_inbox_task", from_filename=True)
+            self.assertEqual(self._dispatch_status(tid)["status"], "queued")
+            self.assertEqual(path.read_bytes(), b"invalid")
+        outbox = self.root / "outbox/collision.json"
+        outbox.write_bytes(b"original")
+        for recover in (False, True):
+            self.bridge.scan(recover=recover)
+            self.assertEqual(outbox.read_bytes(), b"original")
+            self.assertFalse(self._dispatch_status("unpublished")["published"])
+            self.assertEqual((self.root / "inbox/unpublished.task.json").read_bytes(), b"invalid")
+            for tid in ("dedup-copy", "committed", "collision"):
+                self.assertEqual(self._dispatch_status(tid)["reason"], tb.INTAKE_CONFLICT)
+                self.assertEqual((self.root / f"inbox/{tid}.task.json").read_bytes(), b"invalid")
+        self.assertFalse(self.ax.injected_prompts)
+
+    def test_dispatching_unavailable_deadline_and_restart(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        cfg = self.bridge.config()
+        self.ax.write_prompt_and_submit = mock.Mock(return_value=(False, "submit_press_uncertain"))
+        for tid in ("by-mono", "by-date", "restart"):
+            self.bridge.submit_task(pair_id="p1", message="work", task_id=tid, max_wait_seconds=60)
+            self.bridge.process_inbox(cfg, self.ax.system_probes())
+            self.bridge.reconcile_dispatching(cfg, {})
+            self.assertEqual(self._dispatch_status(tid)["status"], "dispatching")
+            with self.bridge.ledger_tx() as ledger:
+                record = ledger["dispatches"][tid]
+                if tid == "by-mono":
+                    record["dispatchAttemptMono"] -= 61
+                elif tid == "by-date":
+                    record.pop("dispatchAttemptMono")
+                    record["dispatchAttemptAt"] = "2000-01-01T00:00:00+00:00"
+            self.bridge.reconcile_dispatching(cfg, {}, from_recover=tid == "restart")
+            self.assertEqual(self._dispatch_status(tid)["status"], "unknown_timeout")
+        self.assertEqual(self.ax.write_prompt_and_submit.call_count, 3)
+
+    def test_queue_wait_reasons_and_empty_outbox(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        self._add_pair("p2", "thread-2", "Gem-2")
+        for pair, tid in (("p1", "first"), ("p1", "second"), ("p2", "other")):
+            self._send_t3(pair, tid)
+        self.bridge.scan()
+        client = tb.Bridge(root=self.root, ax_driver=self.ax)
+        for tid, reason in (("second", "previous_task"), ("other", "window_busy")):
+            rc, result = client.wait_for_task(tid, timeout_s=0)
+            self.assertEqual((rc, result["blockedReason"]), (1, reason))
+            self.assertGreaterEqual(result["waitedSeconds"], 0)
+            self.assertIsNotNone(tb.parse_iso_utc(result["nextCheckAt"]))
+        path = self.root / "outbox/first.json"
+        for pair, message in (("p2", ""), ("p1", None), ("p1", "  ")):
+            tb.atomic_json(path, {"taskId": "first", "pairId": pair, "message": message})
+            self.bridge.scan()
+            if pair != "p1" or message is None:
+                self.assertEqual(client.get_task_status("first")["status"], "in_flight")
+        rc, result = client.wait_for_task("first", timeout_s=0)
+        self.assertEqual((rc, result["reason"]), (2, "gemini_empty_reply"))
+        with mock.patch("sys.stdout", new=io.StringIO()) as output:
+            rc = tb.cmd_task(client, argparse.Namespace(task_cmd="read", task_id="first"))
+        payload = json.loads(output.getvalue())
+        self.assertEqual((rc, payload["ok"], payload["replyCompleteness"]), (2, False, "empty"))
+        self.assertEqual(payload["message"], "  ")
+        self.assertTrue((self.root / "failed/first.task.json").exists())
+        self.assertNotIn("blockedReason", client.get_task_status("second"))
+
+    def test_retry_status_across_restart_and_recovery(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        tid = "retry-delay"
+        self.bridge.submit_task(pair_id="p1", message="work", task_id=tid)
+        self.ax.gemini_running = False
+        self.bridge.scan()
+        client = tb.Bridge(root=self.root, ax_driver=self.ax)
+        before = (self.root / "ledger.json").stat().st_mtime_ns
+        rc, out = client.wait_for_task(tid, timeout_s=0)
+        self.assertEqual((rc, out["reason"]), (1, "wait_timeout"))
+        self.assertEqual(out["lastRetryReason"], "gemini_not_running")
+        self.assertGreaterEqual(out["waitedSeconds"], 0)
+        self.assertTrue(out["nextCheckAt"].endswith("+00:00"))
+        self.assertEqual(before, (self.root / "ledger.json").stat().st_mtime_ns)
+        self.ax.gemini_running = True
+        client.scan(recover=True)
+        self.assertFalse(self.ax.injected_prompts)
+        self.assertNotIn("blockedReason", client.get_task_status(tid))
+        self.ax.confirmation_card = "confirm"
+        for reason in ("confirmation_before_submit", None):
+            with client.ledger_tx() as ledger:
+                ledger["dispatches"][tid]["nextCheckAt"] = tb.now_iso()
+            client.scan()
+            status = client.get_task_status(tid)
+            self.assertEqual(status.get("lastRetryReason"), reason)
+            if reason:
+                snapshot = self._dispatch_status(tid)
+                delay = tb.parse_iso_utc(snapshot["nextCheckAt"]) - tb.parse_iso_utc(snapshot["updatedAt"])
+                self.assertAlmostEqual(delay.total_seconds(), 10, delta=0.01)
+            self.ax.confirmation_card = None
+        self.assertEqual(len(self.ax.injected_prompts), 1)
+
+    def test_retry_ceiling_and_unknown_submit(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        self._send_t3("p1", "retry-1")
+        cfg = self.bridge.config()
+        for _ in range(13):
+            self.bridge._record_cooldown("retry-1", "no_main_window", cfg)
+        record = self._dispatch_status("retry-1")
+        delay = tb.parse_iso_utc(record["nextCheckAt"]) - tb.parse_iso_utc(record["updatedAt"])
+        self.assertAlmostEqual(delay.total_seconds(), 60, delta=0.01)
+        with self.bridge.ledger_tx() as ledger:
+            ledger["dispatches"]["retry-1"]["nextCheckAt"] = tb.now_iso()
+        self.ax.write_prompt_and_submit = mock.Mock(return_value=(False, "submit_unconfirmed"))
+        self.bridge.scan()
+        self.bridge.scan(recover=True)
+        status = self.bridge.get_task_status("retry-1")
+        self.assertEqual(status["dispatchUncertainReason"], "submit_unconfirmed")
+        self.assertNotIn("lastRetryReason", status)
+        self.ax.write_prompt_and_submit.assert_called_once()
+
+    def test_legacy_retry_survives_restart_and_keeps_queue_position(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        tb.atomic_json(self.root / "inbox/z-old.task.json", {
+            "taskId": "z-old", "pairId": "p1", "replyThreadId": "thread-1",
+            "message": "older", "maxWaitSeconds": 120,
+        })
+        self._send_t3("p1", "a-new")
+        with mock.patch.object(self.ax, "ensure_main_window_silent", return_value=(False, False)):
+            self.bridge.scan()
+        client = tb.Bridge(root=self.root, ax_driver=self.ax)
+        client.scan(recover=True)
+        status = client.get_task_status("z-old")
+        self.assertEqual(status["lastRetryReason"], "no_main_window")
+        self.assertEqual(status["maxWaitSeconds"], 120)
+        self.assertIsNone(status["pairUid"])
+        self.assertFalse(self.ax.injected_prompts)
+        with client.ledger_tx() as ledger:
+            ledger["dispatches"]["z-old"]["nextCheckAt"] = tb.now_iso()
+        client.scan()
+        self.assertEqual(client.get_task_status("z-old")["status"], "in_flight")
+        self.assertEqual(client.get_task_status("a-new")["status"], "queued")
+
+    def test_fifo_reverse_ids_with_cooling_head_after_restart(self):
+        for number in range(1, 4):
+            self._add_pair(f"p{number}", f"thread-{number}", f"Gem-{number}")
+        for pair, tid in (("p1", "z-first"), ("p1", "a-second"), ("p2", "y-other"), ("p3", "b-last")):
+            self._send_t3(pair, tid)
+        cfg = self.bridge.config()
+        self.bridge._record_cooldown("z-first", "draft_present", cfg)
+        restarted = tb.Bridge(root=self.root, ax_driver=self.ax)
+        for limit in (1, 2, 10):
+            cfg["max_parallel_tasks"] = limit
+            restarted.save_config(cfg)
+            restarted.scan(recover=True)
+            self.assertEqual([title for title, _ in self.ax.injected_prompts], ["Gem-2", "Gem-3"][:limit])
+            self.assertEqual(restarted.get_task_status("a-second")["status"], "queued")
+        with restarted.ledger_tx() as ledger:
+            ledger["dispatches"]["z-first"]["nextCheckAt"] = tb.now_iso()
+        restarted.scan()
+        self.assertEqual(restarted.get_task_status("z-first")["status"], "in_flight")
+        self.assertEqual(restarted.get_task_status("a-second")["status"], "queued")
+
+    def test_cli_limits_queue_and_boot_recovery(self):
+        self._add_pair("p1", "thread-1", "Gem-1")
+        cfg = self.bridge.config()
+        cfg["max_task_wait_seconds"] = 15
+        self.bridge.save_config(cfg)
+        args = argparse.Namespace(pair="p1", message="work", file=None, stdin=False, task_id="custom",
+                                  reply_to=None, wait=True, timeout=0, max_task_minutes=2)
+        with mock.patch("sys.stdout", new=io.StringIO()) as output:
+            self.assertEqual(tb.cmd_send(self.bridge, args), 1)
+            self.assertEqual(json.loads(output.getvalue())["maxWaitSeconds"], 120)
+        self._send_t3("p1", "default")
+        self.assertEqual(self.bridge.get_task_status("default")["maxWaitSeconds"], 15)
+        with self.bridge.ledger_tx() as ledger:
+            ledger["dispatches"]["custom"]["createdAt"] = "2001-01-01T00:00:00Z"
+        self.bridge.scan(recover=True)
+        self.assertEqual(self.bridge.get_task_status("custom")["status"], "in_flight")
+        with self.bridge.ledger_tx() as ledger:
+            ledger["dispatches"]["custom"].update(dispatchedMono=time.monotonic() + 100,
+                                                   dispatchedAt="2001-01-01T00:00:00Z")
+        self.bridge.scan(recover=True)
+        rc, result = self.bridge.wait_for_task("custom")
+        self.assertEqual((rc, result["status"], result["maxWaitSeconds"]), (2, "timed_out", 120))
+        for key, invalid in (("max_parallel_tasks", 0), ("max_parallel_tasks", 11),
+                             ("max_task_wait_seconds", 9), ("max_task_wait_seconds", 86401)):
+            self.bridge.save_config({**cfg, key: invalid})
+            with self.assertRaises(tb.BridgeError):
+                self.bridge.config()
+
     def test_08_per_pair_fifo_and_cross_pair_concurrency(self) -> None:
         self._add_pair("p1", "thread-1", "Gem-1")
         self._add_pair("p2", "thread-2", "Gem-2")
@@ -845,6 +1063,82 @@ class BridgeUnitTests(unittest.TestCase):
         self.assertEqual(text, "Found two issues.")
         self.assertTrue(flags.get("stopped"))
 
+    def test_capture_content_stability_and_completeness(self):
+        self._add_pair("p1", "thread-1", "Gem-Quality")
+        for tid, text, expected in (
+            ("equal-size", "changed body", "stable_unverified"),
+            ("long-done", "长" * 12000, "truncated"),
+            ("quoted", "The error says Something went wrong. Please try again.", "end_marker"),
+            ("fixed-en", "Something went wrong. Please try again.", "fixed_error"),
+            ("fixed-cn", "出了点问题，请重试。", "fixed_error"),
+            ("empty-done", "", "empty"),
+        ):
+            self._send_t3("p1", tid)
+            self.bridge.scan()
+            with self.bridge.ledger_tx() as ledger:
+                ledger["dispatches"][tid].update(dispatchedMono=time.monotonic() - 10,
+                                                 idleSinceMono=time.monotonic() - 5)
+            chunks = self.ax.conversations["Gem-Quality"]["chunks"]
+            self.bridge.scan()
+            self.assertEqual(self._dispatch_status(tid)["status"], "in_flight")
+            if tid == "equal-size":
+                chunks.append("initial body")
+                self.bridge.scan()
+                chunks[-1] = text
+                self.bridge.scan()
+                self.assertFalse((self.root / "sent/equal-size.receipt.json").exists())
+            else:
+                chunks.extend([text, f"[[T3_BRIDGE_DONE:{tid}]]"])
+                self.bridge.scan()
+            self.bridge.scan()
+            rc, result = self.bridge.wait_for_task(tid, timeout_s=0)
+            payload = self.bridge.read_task_payload(tid)
+            for output in (payload, result, self.bridge.get_task_status(tid)):
+                self.assertEqual(output["replyCompleteness"], expected, tid)
+            if expected in ("empty", "fixed_error"):
+                self.assertEqual(rc, 2)
+                self.assertEqual(payload["message"], text)
+            else:
+                self.assertEqual(rc, 0)
+                self.assertEqual(payload["receipt"]["replyCompleteness"], expected)
+        self.assertEqual(len(self._cli_calls()), 3)
+
+    def test_historical_errors_and_quoted_messages_preserve_digest_checks(self):
+        for tid, message, expected in (
+            ("actual-error", "Something went wrong. Please try again.", "failed"),
+            ("quoted-error", "上次提示“出了点问题，请重试。”，现已恢复。", "sent"),
+            ("old-empty", "", "failed"),
+        ):
+            path = self.root / f"sent/{tid}.json"
+            tb.atomic_json(path, {"taskId": tid, "message": message})
+            with self.bridge.ledger_tx() as ledger:
+                ledger["tasks"][tid] = {"status": "sent", "messageSha256": tb.sha256_text(message)[0]}
+                if tid == "old-empty":
+                    ledger["tasks"][tid].update(receipt="invalid", replyCompleteness=[])
+            self.assertEqual(self.bridge.get_task_status(tid)["status"], expected)
+            self.assertEqual(self.bridge.read_task_payload(tid)["message"], message)
+            rc, result = self.bridge.wait_for_task(tid)
+            self.assertEqual(rc, 2 if expected == "failed" else 0)
+            self.assertEqual(result["status"], expected)
+            tb.atomic_json(path, {"taskId": tid, "message": message + "altered"})
+            with self.assertRaisesRegex(tb.BridgeError, "archived_payload_corrupted"):
+                self.bridge.read_task_payload(tid)
+
+    def test_historical_stable_replies_are_unverified(self):
+        with self.bridge.ledger_tx() as ledger:
+            for index in range(11):
+                tid = f"old-stable-{index}"
+                message = f"Archived answer {index}"
+                tb.atomic_json(self.root / f"sent/{tid}.json", {"taskId": tid, "message": message})
+                ledger["tasks"][tid] = {"status": "sent", "captureChannel": "ax_capture_stable",
+                                        "messageSha256": tb.sha256_text(message)[0]}
+        original = (self.root / "ledger.json").read_bytes()
+        for index in range(11):
+            tid = f"old-stable-{index}"
+            self.assertEqual(self.bridge.get_task_status(tid)["replyCompleteness"], "stable_unverified")
+            self.assertEqual(self.bridge.read_task_payload(tid)["replyCompleteness"], "stable_unverified")
+        self.assertEqual((self.root / "ledger.json").read_bytes(), original)
+
     def test_v222_stopped_reply_without_text_fails_fast(self) -> None:
         self._add_pair("p1", "thread-1", "Gem-Stop")
         self._send_t3("p1", "stop-empty-1")
@@ -1161,12 +1455,18 @@ class BridgePhase1Tests(unittest.TestCase):
         self.ax.write_prompt_and_submit = uncertain_submit
         self.bridge.submit_task(pair_id="loc1", message="Uncertain press", task_id="unc-1")
         self.bridge.scan(recover=False)
-        # Pressed ONCE, zero auto-repress, and continuous scan reconciled dispatching -> unknown_timeout
         self.assertEqual(press_calls[0], 1)
         st = self.bridge.get_task_status("unc-1")
         self.assertEqual(st["status"], "unknown_timeout")
         self.assertEqual(st["reason"], "dispatch_submit_outcome_unknown")
         self.assertTrue((self.root / "failed/unc-1.task.json").exists())
+        self.assertEqual(st["dispatchUncertainReason"], "submit_press_uncertain")
+        self.bridge.scan(recover=True)
+        self.assertEqual(press_calls[0], 1)
+        rc, result = self.bridge.wait_for_task("unc-1", timeout_s=0)
+        self.assertEqual(rc, 2)
+        self.assertEqual(result["dispatchUncertainReason"], "submit_press_uncertain")
+        self.assertIn("禁止重发", result["fix"])
 
         # Case 2: pressed once, Gemini actually received sentinel even though submit returned uncertain
         press_calls[0] = 0
@@ -1569,6 +1869,16 @@ class BridgePhase1Tests(unittest.TestCase):
         bx.ax.AXUIElementSetAttributeValue.assert_not_called()
         bx.perform_action.assert_not_called()
 
+        bx.is_frontmost.return_value = False
+        bx._get_str.return_value = "original draft"
+        self.assertEqual(bx.write_prompt_and_submit(999, "Prompt body"), (False, "draft_present"))
+        bx.ax.AXUIElementSetAttributeValue.assert_not_called()
+        bx._get_str.side_effect = ["", "", "incomplete"]
+        self.assertEqual(bx.write_prompt_and_submit(999, "Prompt body"), (False, "ax_value_verify_failed"))
+        bx.perform_action.assert_not_called()
+        bx._get_str.side_effect = None
+        bx._get_str.return_value = "Prompt body"
+
         # The user may switch to Gemini while the send button is becoming enabled.
         bx.is_frontmost.return_value = False
 
@@ -1900,6 +2210,15 @@ class BridgePhase1Tests(unittest.TestCase):
             self.assertEqual(tb.cmd_task(self.bridge, argparse.Namespace(task_cmd="wait", task_id="fail-wait-2", timeout=0.5, return_on_attention=True)), 2)
             self.assertEqual(tb.cmd_task(self.bridge, argparse.Namespace(task_cmd="wait", task_id="attn-wait-3", timeout=0.5, return_on_attention=True)), 3)
 
+        with self.bridge.ledger_tx() as ld:
+            del ld["dispatches"]["attn-wait-3"]
+        self.bridge.scan()
+        self.assertEqual(self.bridge.get_task_status("q-wait-1")["status"], "in_flight")
+        tb.atomic_json(self.root / "outbox/q-wait-1.json", {
+            "taskId": "q-wait-1", "pairId": "loc_clean", "message": "Done",
+        })
+        self.bridge.scan()
+        self.assertEqual(self.bridge.get_task_status("q-wait-1")["status"], "sent")
         # replyMode="outbox": confirmation card detected & cleared, NO AX scraping, expires to max_task_wait_exceeded_while_needs_attention
         self.bridge.submit_task(pair_id="loc_obx", message="Outbox mode", task_id="obx-card-1")
         self.bridge.scan(recover=False)
@@ -1910,6 +2229,11 @@ class BridgePhase1Tests(unittest.TestCase):
         self.ax.confirmation_card = "ActionCardRemyConfirmationCard"
         self.bridge.scan(recover=False)
         self.assertEqual(self.bridge.get_task_status("obx-card-1")["status"], "needs_attention")
+        rc, attention = self.bridge.wait_for_task("obx-card-1", timeout_s=0, return_on_attention=True)
+        self.assertEqual(rc, 3)
+        self.assertEqual(attention["blockedReason"], "manual_confirmation_required")
+        self.assertGreaterEqual(attention["waitedSeconds"], 0)
+        self.assertIsNotNone(tb.parse_iso_utc(attention["nextCheckAt"]))
 
         self.ax.confirmation_card = None
         self.ax.conversations["Gem-OutboxOnly"]["badge"] = None
@@ -2672,6 +2996,192 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertEqual(st_a["status"], "failed")
         self.assertEqual(st_a["reason"], "invalid_inbox_task")
         self.assertEqual(self.bridge.get_task_status("task-b")["status"], "in_flight")
+
+    def _add_intake_pair(self, name: str) -> None:
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            tb.cmd_pair(self.bridge, argparse.Namespace(
+                pair_cmd="add", id=name, adapter="local", t3_thread=None,
+                gemini_title=name, reply_to=None, label=None, workspace=None,
+                route="gemini", reply_mode="auto", force=False,
+            ))
+        self.ax.add_conv(name)
+
+    def test_published_intake_25_records_and_scoped_health(self) -> None:
+        import mcp_server
+
+        self._add_intake_pair("visible")
+        self._add_intake_pair("hidden")
+        changes = {
+            "wrong-id": {"taskId": "normal"}, "wrong-pair": {"pairId": "hidden"},
+            "wrong-uid": {"pairUid": "wrong"}, "wrong-adapter": {"adapter": "t3"},
+            "wrong-thread": {"replyThreadId": "other"}, "wrong-message": {"message": "altered"},
+        }
+        duplicates = {
+            "duplicate": "inbox", "flight": "inbox/in_flight", "done": "inbox/done",
+            "out": "outbox", "sending": "sending", "flat": "sent", "payload": "sent/payloads",
+            "receipt": "sent", "bad-reply": "failed",
+        }
+        ids = [*changes, *duplicates, "normal", "unpublished", "failed-only", "hidden",
+               "stage", "link", "hardlink", "broken", "pending", "success"]
+        self.assertEqual(len(ids), 25)
+        for tid in ids:
+            pair = "hidden" if tid == "hidden" else "visible"
+            self.bridge.submit_task(pair_id=pair, task_id=tid, message="work")
+            if tid == "normal":
+                continue
+            path = self.bridge.move(self.root / "inbox" / f"{tid}.task.json", "failed")
+            if tid in changes:
+                tb.atomic_json(path, {**json.loads(path.read_bytes()), **changes[tid]})
+            if tid in duplicates:
+                folder = duplicates[tid]
+                name = path.name if folder.startswith("inbox") else f"{tid}.json"
+                if tid == "receipt":
+                    name = f"{tid}.receipt.json"
+                shutil.copyfile(path, self.root / folder / name)
+            if tid == "stage":
+                stage = self.bridge.ledger()["dispatches"][tid]["stagingFile"]
+                shutil.copyfile(path, self.root / "inbox" / stage)
+            if tid == "link":
+                path.rename(self.tmp / "target")
+                path.symlink_to(self.tmp / "target")
+            if tid == "hardlink":
+                os.link(path, self.tmp / "extra")
+            if tid == "broken":
+                path.write_bytes(b"{")
+        with self.bridge.ledger_tx() as ledger:
+            ledger["dispatches"]["unpublished"]["published"] = False
+            ledger["tasks"]["pending"] = {"status": "sending"}
+            ledger["tasks"]["success"] = {
+                "status": "sent", "pairId": "visible", "adapter": "local",
+                "pairUid": ledger["dispatches"]["success"]["pairUid"],
+                "receipt": {"taskId": "success", "accepted": True},
+            }
+
+        initial = self.bridge.ledger()
+        server = mcp_server.McpStdioServer(
+            self.bridge, mcp_server.McpScope(allow_pairs={"visible"}), io.BytesIO(), io.BytesIO(),
+        )
+        self.addCleanup(server.fast_pool.shutdown)
+        self.addCleanup(server.wait_pool.shutdown)
+        with mock.patch.object(tb, "read_bytes", wraps=tb.read_bytes) as reads:
+            self.assertEqual(server._tool_health()[1]["scopedActiveTaskCount"], 2)
+            self.assertFalse(any(call.args[0].name == "hidden.task.json" for call in reads.call_args_list))
+        self.assertEqual(self.bridge.ledger()["dispatches"]["hidden"]["status"], "queued")
+        self.assertTrue(server._tool_wait({"task_id": "hidden"}, threading.Event())[0])
+        # Each entry point starts with the original stale ledger.
+        tb.atomic_json(self.root / "ledger.json", initial)
+        with mock.patch("sys.stdout", new=io.StringIO()) as output:
+            self.assertEqual(tb.cmd_status(self.bridge, True), 0)
+            counts = json.loads(output.getvalue())["dispatchStates"]
+        self.assertEqual((counts["queued"], counts["failed"], counts["completed"]), (2, 2, 1))
+        self.assertEqual(counts["unknown_timeout"], 20)
+        settled = self.bridge.ledger()["dispatches"]
+        tb.atomic_json(self.root / "ledger.json", initial)
+        for tid in ids:
+            self.bridge.get_task_status(tid)
+        for tid, dispatch in self.bridge.ledger()["dispatches"].items():
+            self.assertEqual(dispatch["status"], settled[tid]["status"], tid)
+            self.assertEqual(dispatch.get("reason"), settled[tid].get("reason"), tid)
+        restarted = tb.Bridge(root=self.root, cli_path=str(self.cli), t3_home=str(self.tmp), ax_driver=self.ax)
+        with mock.patch.object(tb, "atomic_json_bytes", side_effect=AssertionError("unexpected rewrite")):
+            for tid in ids:
+                with self.subTest(tid=tid):
+                    status = restarted.get_task_status(tid)
+                    if tid in ("normal", "unpublished"):
+                        self.assertEqual(status["status"], "queued")
+                    elif tid == "success":
+                        self.assertEqual(status["status"], "sent")
+                    else:
+                        expected = "quarantined_in_failed" if tid in ("failed-only", "hidden") else tb.INTAKE_CONFLICT
+                        self.assertEqual(status["reason"], expected)
+                        rc, result = restarted.wait_for_task(tid, timeout_s=0.5)
+                        self.assertEqual((rc, result["completed"], result["reason"]), (2, True, expected))
+                        self.assertTrue((self.root / "failed" / f"{tid}.task.json").exists())
+        self.assertEqual(self._cli_calls(), [])
+
+    def test_published_intake_committed_reply_and_foreign_receipt(self) -> None:
+        import mcp_server
+
+        self._add_intake_pair("owner")
+        self._add_intake_pair("other")
+        scope = mcp_server.McpScope(allow_pairs={"owner"})
+        for tid in ("accepted", "foreign", "rebound"):
+            self.bridge.submit_task(pair_id="owner", task_id=tid, message="request")
+            self.bridge.move(self.root / "inbox" / f"{tid}.task.json", "failed")
+            original = self.bridge.ledger()["dispatches"][tid]
+            if tid == "rebound":
+                with self.bridge.pairs_tx() as pairs:
+                    pairs["pairs"]["owner"]["pairUid"] = "a" * 32
+                self.bridge.scan(recover=True)
+                self.assertEqual(self.bridge.get_task_status(tid)["reason"], tb.INTAKE_CONFLICT)
+                continue
+            owner = "other" if tid == "foreign" else "owner"
+            self.bridge._finalize_outbox_delivery(
+                task_id=tid, raw_data={"message": "reply"}, delivery_res={}, sending_path=None,
+                meta={"pairId": owner, "pairUid": self.bridge.pairs()["pairs"][owner]["pairUid"],
+                      "adapter": "local", "roleLabel": "assistant", "targetTag": "local"},
+            )
+            with self.bridge.ledger_tx() as ledger:
+                ledger["dispatches"][tid] = original
+            allowed, _ = scope.authorize_task(tid, self.bridge.pairs(), self.bridge.ledger())
+            self.assertEqual(allowed, tid == "accepted")
+            if tid == "foreign":
+                with self.assertRaisesRegex(tb.BridgeError, tb.INTAKE_CONFLICT):
+                    self.bridge.read_task_payload(tid)
+            rc, result = self.bridge.wait_for_task(tid, timeout_s=0.5)
+            if tid == "accepted":
+                self.assertEqual((rc, result["status"], result["message"]), (0, "sent", "reply"))
+            else:
+                self.assertEqual((rc, result["reason"]), (2, tb.INTAKE_CONFLICT))
+                self.assertNotIn("receipt", result)
+                self.assertNotIn("message", result)
+        self.assertEqual(self.ax.injected_prompts, [])
+
+    def test_published_intake_t3_thread_and_recovery(self) -> None:
+        with self.bridge.pairs_tx() as pairs:
+            pairs["pairs"]["t3"] = {
+                "pairId": "t3", "t3ThreadId": "thread-a", "defaultReplyThreadId": "thread-a",
+                "allowedReplyThreadIds": ["thread-a", "thread-b"], "geminiTitle": "Gem-T3",
+                "route": "gemini", "replyMode": "auto", "enabled": True,
+            }
+        self.ax.add_conv("Gem-T3")
+        for tid in ("valid", "changed", "stage-extra"):
+            self.bridge.submit_task(pair_id="t3", task_id=tid, message="work", reply_to="thread-b")
+            path = self.bridge.move(self.root / "inbox" / f"{tid}.task.json", "failed")
+            if tid == "changed":
+                tb.atomic_json(path, {**json.loads(path.read_bytes()), "replyThreadId": "thread-a"})
+            if tid == "stage-extra":
+                shutil.copyfile(path, self.root / "inbox" / "._stage.stage-extra.cafebabe.task.json")
+        self.bridge.scan(recover=True)
+        self.assertEqual(self.bridge.ledger()["dispatches"]["valid"]["status"], "failed")
+        self.assertTrue((self.root / "inbox/._stage.stage-extra.cafebabe.task.json").is_file())
+        for tid in ("changed", "stage-extra"):
+            self.assertEqual(self.bridge.wait_for_task(tid, timeout_s=0.5)[1]["reason"], tb.INTAKE_CONFLICT)
+        self.assertEqual(self.ax.injected_prompts, [])
+        self.assertEqual(self._cli_calls(), [])
+
+    def test_published_intake_move_during_dispatch(self) -> None:
+        self._add_intake_pair("race")
+        original = self.ax.poll_conversation
+        for turn in (1, 2):
+            tid = f"move-{turn}"
+            self.bridge.submit_task(pair_id="race", task_id=tid, message="work")
+            calls = 0
+
+            def move_during_poll(pid):
+                nonlocal calls
+                calls += 1
+                if calls == turn:
+                    self.bridge.move(self.root / "inbox" / f"{tid}.task.json", "failed")
+                return original(pid)
+
+            with mock.patch.object(self.ax, "poll_conversation", side_effect=move_during_poll):
+                self.bridge.process_inbox(self.bridge.config(), self.ax.system_probes())
+            self.assertEqual(self.bridge.ledger()["dispatches"][tid]["status"], "failed")
+            self.bridge.scan(recover=True)
+            self.assertEqual(self.bridge.wait_for_task(tid)[1]["reason"], "quarantined_in_failed")
+        self.assertEqual(self.ax.injected_prompts, [])
+        self.assertEqual(self._cli_calls(), [])
 
     def test_active_pair_summary_uses_frozen_dispatch(self) -> None:
         tb.atomic_json(self.root / "inbox/in_flight/frozen.task.json", {

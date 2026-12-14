@@ -377,19 +377,19 @@ class MacOSAXBridge:
             return None
         return int(out.value)
 
-    def _get_str(self, el: int, name: str) -> str:
+    def _get_str(self, el: int, name: str, default: str = "") -> str:
         ref = self._copy_attr(el, name)
         if not ref:
-            return ""
+            return default
         try:
             if self.cf.CFGetTypeID(ref) != self.cf.CFStringGetTypeID():
-                return ""
+                return default
             length = int(self.cf.CFStringGetLength(ref))
             cap = max(64, int(self.cf.CFStringGetMaximumSizeForEncoding(length, self._K_CF_STRING_UTF8)) + 1)
             buf = ctypes.create_string_buffer(cap)
             if self.cf.CFStringGetCString(ref, buf, cap, self._K_CF_STRING_UTF8):
                 return buf.value.decode("utf-8", errors="replace")
-            return ""
+            return default
         finally:
             self.cf.CFRelease(ref)
 
@@ -1120,11 +1120,20 @@ class MacOSAXBridge:
                     # While the user owns the window there is no usable automation
                     # target. Return a known pre-submit reason so dispatch can retry.
                     if self.is_frontmost(pid):
-                        return False, "no_main_window"
-                    draft = self._get_str(ta, "AXValue")
-                    if draft.strip() and draft != prompt_text:
-                        return False, "ax_value_verify_failed"
+                        return False, "gemini_frontmost"
+                    # Unreadable AXValue must never be treated as an empty draft.
+                    draft = self._get_str(ta, "AXValue", default="\x00")
+                    if draft == "\x00":
+                        return False, "composer_unreadable"
+                    if draft and draft != prompt_text:
+                        return False, "draft_present"
+                    if self.is_frontmost(pid):
+                        return False, "gemini_frontmost"
                     self.ax.AXUIElementSetAttributeValue(ta, self._attr("AXFocused"), self._k_true)
+                    if self.is_frontmost(pid):
+                        return False, "gemini_frontmost"
+                    if self._get_str(ta, "AXValue", default="\x00") != draft:
+                        return False, "draft_present"
                     # Set the text once. Setting AXValue replaces the whole draft, and each extra
                     # text change while Gemini is redrawing can freeze its UI (seen on 1.147).
                     cf_prompt = self._cfstr(prompt_text)
@@ -1150,7 +1159,7 @@ class MacOSAXBridge:
                     if btn is not None:
                         try:
                             if self.is_frontmost(pid):
-                                return False, "no_main_window"
+                                return False, "gemini_frontmost"
                             current = self._find_composer(win)
                             if not current:
                                 return False, "composer_not_found"
@@ -1160,7 +1169,7 @@ class MacOSAXBridge:
                             finally:
                                 self.cf.CFRelease(current)
                             if self.is_frontmost(pid):
-                                return False, "no_main_window"
+                                return False, "gemini_frontmost"
                             press_attempted = True
                             rc_press = int(self.perform_action(btn, "AXPress"))
                         finally:
@@ -1182,7 +1191,7 @@ class MacOSAXBridge:
                     ta2 = self._find_composer(win)
                     if ta2 is not None:
                         try:
-                            cur_val = self._get_str(ta2, "AXValue").strip()
+                            cur_val = self._get_str(ta2, "AXValue", default="\x00").strip()
                             if cur_val in (
                                 "", "问问 Gemini", "分配任务", "描述任务", "接下来做什么？",
                                 "Ask Gemini", "Assign a task", "Describe a task", "Message Gemini",

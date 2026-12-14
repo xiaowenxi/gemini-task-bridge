@@ -309,6 +309,7 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(sc_to["completed"])
             self.assertEqual(sc_to["status"], "queued")
             tid = sc_to["taskId"]
+            self.bridge._record_cooldown(tid, "draft_present", self.bridge.config())
 
             # 2. Idempotency replay returns same taskId with idempotentReplay=True; conflicting message -> isError=True
             c.send({
@@ -322,6 +323,18 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(r_rep["isError"])
             self.assertEqual(r_rep["structuredContent"]["taskId"], tid)
             self.assertTrue(r_rep["structuredContent"]["idempotentReplay"])
+            self.assertEqual(r_rep["structuredContent"]["lastRetryReason"], "draft_present")
+            for request_id, name, arguments in (
+                (30, "gemini_wait", {"task_id": tid}),
+                (31, "gemini_send", {"pair_id": "loc_a", "message": "Wait timeout",
+                                     "wait": True, "idempotency_key": "idem-1"}),
+            ):
+                c.send({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                        "params": {"name": name, "arguments": {**arguments, "timeout_seconds": 1}}})
+                pending = c.recv(timeout=3)["result"]["structuredContent"]
+                self.assertEqual(pending["lastRetryReason"], "draft_present")
+                self.assertEqual(pending["reason"], "wait_timeout")
+                self.assertIn("nextCheckAt", pending)
 
             c.send({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -348,6 +361,10 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(sc_att["completed"])
             self.assertEqual(sc_att["status"], "needs_attention")
             self.assertEqual(sc_att["attentionEpisode"], 2)
+            self.assertEqual(sc_att["blockedReason"], "manual_confirmation_required")
+            self.assertGreaterEqual(sc_att["waitedSeconds"], 0)
+            self.assertIsNotNone(tb.parse_iso_utc(sc_att["nextCheckAt"]))
+            self.assertNotIn("lastRetryReason", sc_att)
 
             # 4. Complete task under old pairUid, then recreate loc_a with a new pairUid -> gemini_read denied!
             old_msg = "Old generation secret"
@@ -568,6 +585,8 @@ class McpServerTests(unittest.TestCase):
             r_wait = c.recv(timeout=2.0)["result"]
             self.assertFalse(r_wait["isError"])
             self.assertEqual(r_wait["structuredContent"]["message"], big_reply)
+            for result in (r_read, r_wait):
+                self.assertEqual(result["structuredContent"]["replyCompleteness"], "structured")
         finally:
             rc, _ = c.close()
             self.assertEqual(rc, 0)
@@ -600,6 +619,8 @@ class McpServerTests(unittest.TestCase):
             c.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
                 "name": "gemini_wait", "arguments": {"task_id": tid1, "timeout_seconds": 1}}})
             r3 = c.recv(timeout=3.0)["result"]["structuredContent"]
+            self.assertEqual(r3["maxWaitSeconds"], 2700)
+            self.assertEqual(r2["structuredContent"]["maxWaitSeconds"], 120)
             self.assertEqual(r3.get("blockedReason"), "gemini_not_responding")
             self.assertIn("pkill -x Gemini", r3.get("fix", ""))
         finally:

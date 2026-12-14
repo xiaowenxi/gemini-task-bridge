@@ -126,6 +126,13 @@ class McpScope:
             return False, None
         if pair.get("pairUid") != pair_uid or tb.pair_adapter(pair) != adapter:
             return False, None
+        if isinstance(d_rec, dict) and isinstance(t_rec, dict):
+            if t_rec.get("status") == "sent" and not tb.sent_matches_dispatch(task_id, t_rec, d_rec):
+                return False, None
+            if any(t_rec.get(key, src.get(key)) != src.get(key) for key in ("pairId", "pairUid", "adapter")):
+                return False, None
+            if t_rec.get("resolvedThreadId", src.get("replyThreadId")) != src.get("replyThreadId"):
+                return False, None
         return True, pair_id
 
 
@@ -152,8 +159,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "gemini_send",
         "description": (
             "Submit a task to a scoped Gemini bridge pair. Defaults to non-blocking immediate return with durable taskId. "
-            "Tasks run one at a time across all pairs and wait in a queue. max_task_minutes sets when the bridge gives up "
-            "on this task (default 30); a timed-out result includes partialMessage when Gemini had written something."
+            "Tasks queue in submission order per pair. Parallelism defaults to one. max_task_minutes sets when the bridge gives up "
+            "after dispatch (configured default, normally 30 minutes). Timeouts include partialMessage when available."
         ),
         "inputSchema": {
             "type": "object",
@@ -382,9 +389,7 @@ class McpStdioServer:
 
     def _tool_health(self) -> tuple[bool, dict[str, Any]]:
         cfg = self.bridge.config()
-        pairs_data = self.bridge.pairs()
-        with tb.file_lock(self.bridge.root / ".ledger.lock"):
-            ledger_data = self.bridge.ledger()
+        pairs_data, ledger_data = self.bridge.reconciled_snapshot(cfg, authorize=self.scope.authorize_task)
         health = self.bridge.read_health() or {}
         agent = tb.agent_info(root=self.bridge.root)
 
@@ -543,13 +548,14 @@ class McpStdioServer:
             is_terminal_err = st["status"] in ("failed", "timed_out", "unknown_timeout")
             if is_terminal_err:
                 err_out = {"ok": False, "completed": True, "taskId": tid, "pairId": pair_id, "status": st["status"], "reason": st.get("reason")}
+                err_out.update(tb.task_details(st))
                 if st.get("partialMessage"):
                     err_out["partialMessage"] = st["partialMessage"]
                 return True, err_out
             if st["status"] == "sent":
                 try:
                     p = self.bridge.read_task_payload(tid)
-                    return False, _with_replay({"ok": True, "completed": True, "taskId": tid, "pairId": pair_id, "status": "sent", "message": p["message"], "receipt": p.get("receipt")})
+                    return False, _with_replay({"ok": True, "completed": True, "taskId": tid, "pairId": pair_id, "status": "sent", **tb.task_details(p), "message": p["message"], "receipt": p.get("receipt")})
                 except tb.BridgeError as exc:
                     return True, {"ok": False, "taskId": tid, "error": str(exc)}
             if st["status"] == "direct_t3":
@@ -560,10 +566,9 @@ class McpStdioServer:
                 "taskId": tid,
                 "pairId": pair_id,
                 "status": st["status"],
+                **tb.task_details(st),
                 "nextAction": "call gemini_wait with task_id",
             }
-            if st.get("blockedReason"):
-                pending_out["blockedReason"] = st["blockedReason"]
             return False, _with_replay(pending_out)
 
         rc, wait_out = self.bridge.wait_for_task(
@@ -581,7 +586,7 @@ class McpStdioServer:
             wait_out["completed"] = False
             wait_out["nextAction"] = (
                 "ask user to confirm in Gemini.app then call gemini_wait with task_id"
-                if rc == 3
+                if rc == 3 or wait_out.get("blockedReason") == "confirmation_before_submit"
                 else "call gemini_wait with task_id"
             )
             return False, _with_replay(wait_out)
@@ -614,7 +619,7 @@ class McpStdioServer:
             out["completed"] = False
             out["nextAction"] = (
                 "ask user to confirm in Gemini.app then call gemini_wait with task_id"
-                if rc == 3
+                if rc == 3 or out.get("blockedReason") == "confirmation_before_submit"
                 else "call gemini_wait with task_id"
             )
             return False, out
@@ -631,7 +636,7 @@ class McpStdioServer:
             return True, deny_payload
         try:
             res = self.bridge.read_task_payload(tid)
-            return False, res
+            return not res["ok"], res
         except tb.BridgeError as exc:
             return True, {"ok": False, "taskId": tid, "error": str(exc)}
 

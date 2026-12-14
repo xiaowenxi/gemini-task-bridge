@@ -591,10 +591,14 @@ class ControlPlaneTests(unittest.TestCase):
         self.ax.frontmost = True
         self.daemon.process_inbox(self.cfg, self.ax.system_probes())
         self.assertFalse(self.ax.injected_prompts)
-        self.assertFalse(self.daemon._dispatch_cooldown)
+        status = self.client.get_task_status("regular-task")
+        self.assertEqual(status["blockedReason"], "gemini_frontmost")
+        self.assertNotIn("nextCheckAt", self.daemon.ledger()["dispatches"]["regular-task"])
+        self.assertNotIn("retryCount", self.daemon.ledger()["dispatches"]["regular-task"])
         self.ax.frontmost = False
         self.daemon.process_inbox(self.cfg, self.ax.system_probes())
         self.assertEqual(len(self.ax.injected_prompts), 1)
+        self.assertNotIn("blockedReason", self.client.get_task_status("regular-task"))
 
     def test_ui_requests_wait_while_user_is_in_gemini(self):
         downloads, ref = self._image_env()

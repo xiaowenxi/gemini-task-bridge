@@ -28,7 +28,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 SCRIPT = Path(__file__).resolve()
@@ -126,6 +126,7 @@ ACTIVE_DISPATCH_STATUSES = (
     "sending",
     "direct_t3_sending",
 )
+INTAKE_CONFLICT = "intake_conflict_manual_review_required_no_retry"
 TERMINAL_DISPATCH_STATUSES = (
     "direct_t3",
     "completed",
@@ -139,14 +140,20 @@ OUTBOX_RECEIPT_ALLOWED_STATUSES = (
     "needs_attention",
     "captured_to_outbox",
 )
+RETRY_FIELDS = ("lastRetryReason", "retryCount", "retrySince", "nextCheckAt", "pollWait")
 TRANSIENT_LEDGER_FIELDS = (
+    *RETRY_FIELDS,
     "baselineChunks",
     "idleSinceMono",
     "stableSinceMono",
     "stableCount",
     "lastPollLen",
+    "lastPollDigest",
 )
 PRE_SUBMIT_REVERT_REASONS = frozenset({
+    "draft_present",
+    "composer_unreadable",
+    "gemini_frontmost",
     "empty_prompt",
     "no_main_window",
     "composer_not_found",
@@ -201,6 +208,14 @@ class BridgeError(Exception):
 
 
 _UNSET: Any = object()
+
+
+def task_details(status: dict[str, Any]) -> dict[str, Any]:
+    keys = (
+        "maxWaitSeconds", "replyCompleteness", "captureChannel", "blockedReason",
+        "lastRetryReason", "waitedSeconds", "nextCheckAt", "dispatchUncertainReason",
+    )
+    return {key: status[key] for key in keys if key in status}
 
 
 def now_iso() -> str:
@@ -523,9 +538,56 @@ def build_framed_prompt(
     )
 
 
+TRUNCATION_NOTICE = "\n\n[Note: Reply truncated to fit bridge size limits; inspect the paired Gemini Desktop conversation for the full response.]"
+FIXED_REPLY_ERROR = re.compile(
+    r"(?:Something went wrong(?: \(\d+\))?[.!]?(?:\s+Please try again(?: later)?[.!]?)?"
+    r"|An error occurred[.!]?(?: Please try again(?: later)?[.!]?)?"
+    r"|(?:系统)?(?:出了点问题|出现问题|出现了问题|出错了|发生错误|发生了错误|出现错误|出现了错误|發生錯誤|發生了錯誤)"
+    r"[。！，,]?(?:请(?:稍后)?(?:重试|再试)|請(?:稍後)?再試)?[。！]?)",
+    re.IGNORECASE,
+)
+
+
+def reply_completeness(channel: Any, message: str | None) -> str:
+    if message and message.endswith(TRUNCATION_NOTICE):
+        return "truncated"
+    body = message.strip() if message is not None else ""
+    if (isinstance(channel, str) and channel.startswith("ax_capture_")
+            and body.startswith("[Bridge Reply: ") and " -> T3] Task: " in body):
+        body = body.partition("\n")[2].strip()
+    if message is not None and not body:
+        return "empty"
+    if FIXED_REPLY_ERROR.fullmatch(body):
+        return "fixed_error"
+    if channel == "ax_capture_sentinel":
+        return "end_marker"
+    if channel == "ax_capture_stable":
+        return "stable_unverified"
+    if channel == "ax_capture_stopped":
+        return "stopped"
+    if channel == "outbox_json":
+        return "structured"
+    return "legacy"
+
+
+def reply_details(record: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    receipt = record.get("receipt")
+    info = receipt if isinstance(receipt, dict) else {}
+    payload = payload or {}
+    channel = record.get("captureChannel") or info.get("captureChannel") or payload.get("captureChannel")
+    quality = info.get("replyCompleteness") or record.get("replyCompleteness")
+    if quality not in ("structured", "legacy", "truncated", "empty", "fixed_error",
+                       "end_marker", "stable_unverified", "stopped"):
+        quality = reply_completeness(channel, payload.get("message"))
+    result = {"captureChannel": channel, "replyCompleteness": quality, "receipt": receipt}
+    if info:
+        result["receipt"] = {**info, "replyCompleteness": quality}
+    return result
+
+
 def _clip_to_limits(text: str, max_bytes: int, max_lines: int) -> str:
     lines = text.splitlines()
-    notice = "\n\n[Note: Reply truncated to fit bridge size limits; inspect the paired Gemini Desktop conversation for the full response.]"
+    notice = TRUNCATION_NOTICE
     notice_bytes = len(notice.encode("utf-8"))
     clipped = False
 
@@ -653,7 +715,11 @@ def extract_gemini_reply(
     cleaned = "\n".join(cleaned_lines).strip()
     if not cleaned:
         return has_sentinel, ""
-    return has_sentinel, _clip_to_limits(cleaned, max_bytes=max_bytes, max_lines=max_lines)
+    clipped = _clip_to_limits(cleaned, max_bytes=max_bytes, max_lines=max_lines)
+    if flags is not None:
+        flags["truncated"] = clipped.endswith(TRUNCATION_NOTICE)
+        flags["digest"] = sha256_text(cleaned)[0]
+    return has_sentinel, clipped
 
 
 MAX_WAIT_SECONDS_RANGE = (60, 86400)
@@ -785,6 +851,31 @@ def _allowed_reply_targets_for_pair(pair: dict[str, Any], pairs_data: dict[str, 
         ):
             targets.add(other["t3ThreadId"])
     return targets
+
+
+def sent_matches_dispatch(tid: str, task: dict[str, Any], dispatch: dict[str, Any]) -> bool:
+    """A committed reply must belong to the frozen request, including its destination."""
+    adapter = dispatch.get("adapter", "t3")
+    if (
+        task.get("unregisteredReceipt") or task.get("taskId", tid) != tid
+        or dispatch.get("taskId", tid) != tid or not isinstance(dispatch.get("pairId"), str)
+        or task.get("pairId") != dispatch.get("pairId")
+        or task.get("pairUid") != dispatch.get("pairUid")
+        or task.get("adapter", "t3") != adapter
+        or task.get("resolvedThreadId") != dispatch.get("replyThreadId")
+    ):
+        return False
+    receipt = task.get("receipt")
+    if receipt is None:
+        return True  # Older committed tasks may lack an embedded receipt.
+    return (
+        isinstance(receipt, dict) and receipt.get("accepted") is True
+        and receipt.get("taskId") == tid and not receipt.get("unregisteredReceipt")
+        and receipt.get("deliveryAdapter", adapter) == adapter
+        and all(receipt.get(key, task.get(key)) == task.get(key) for key in (
+            "pairId", "pairUid", "resolvedThreadId", "messageSha256", "messageBytes",
+        ))
+    )
 
 
 class DeliveryAdapter:
@@ -946,7 +1037,6 @@ class Bridge:
         self.started_at = now_iso()
         self._ax_missing_notified = False
         self._locked_notified = False
-        self._dispatch_cooldown: dict[str, tuple[float, int, str]] = {}
         self._unresponsive_since: float | None = None
         self._unresponsive_notified = False
 
@@ -1077,6 +1167,7 @@ class Bridge:
         max_wait = c.get("max_task_wait_seconds", 1800)
         if isinstance(max_wait, bool) or not isinstance(max_wait, int) or not 10 <= max_wait <= 86400:
             raise BridgeError("invalid_max_task_wait")
+        c["max_task_wait_seconds"] = max_wait
         max_par = c.get("max_parallel_tasks", 1)
         if isinstance(max_par, bool) or not isinstance(max_par, int) or not 1 <= max_par <= 10:
             raise BridgeError("invalid_max_parallel_tasks")
@@ -1138,16 +1229,19 @@ class Bridge:
         with file_lock(self.root / ".ledger.lock"):
             data = self.ledger()
             yield data
-            self._prune_terminal_dispatches(data)
-            encoded = encode_json_bytes(data)
-            size = len(encoded)
-            if size > LEDGER_WARN_BYTES:
-                self.log("ledger_size_warning", bytes=size)
-            if enforce_intake_cap and size > LEDGER_INTAKE_MAX_BYTES:
-                raise BridgeError("ledger_intake_capacity_exceeded")
-            if size > LEDGER_HARD_MAX_BYTES:
-                raise BridgeError("ledger_size_limit_exceeded")
-            atomic_json_bytes(self.root / "ledger.json", encoded)
+            self._save_ledger_locked(data, enforce_intake_cap)
+
+    def _save_ledger_locked(self, data: dict[str, Any], enforce_intake_cap: bool = False) -> None:
+        self._prune_terminal_dispatches(data)
+        encoded = encode_json_bytes(data)
+        size = len(encoded)
+        if size > LEDGER_WARN_BYTES:
+            self.log("ledger_size_warning", bytes=size)
+        if enforce_intake_cap and size > LEDGER_INTAKE_MAX_BYTES:
+            raise BridgeError("ledger_intake_capacity_exceeded")
+        if size > LEDGER_HARD_MAX_BYTES:
+            raise BridgeError("ledger_size_limit_exceeded")
+        atomic_json_bytes(self.root / "ledger.json", encoded)
 
     def move(self, path: Path, directory: str) -> Path:
         parent = self.root / directory
@@ -1431,6 +1525,7 @@ class Bridge:
         pairs_data: dict[str, Any],
         ledger_data: dict[str, Any],
         allow_claimed_sending: bool = False,
+        allow_empty_dispatch: bool = False,
     ) -> dict[str, Any]:
         """Validate outbox receipt against frozen dispatch ownership and adapter stage rules."""
         if not isinstance(data, dict):
@@ -1439,7 +1534,9 @@ class Bridge:
         message = data.get("message")
         if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id) or filename != f"{task_id}.json":
             raise BridgeError("invalid_task_id_or_filename")
-        if not isinstance(message, str) or not message.strip():
+        if not isinstance(message, str) or (
+            not message.strip() and not (allow_empty_dispatch and task_id in ledger_data["dispatches"])
+        ):
             raise BridgeError("empty_or_nonstring_message")
         if (
             "\x00" in message
@@ -1573,6 +1670,18 @@ class Bridge:
 
         raise BridgeError("invalid_fields")
 
+    def _fail_reply(self, tid: str, quality: str, message: str) -> None:
+        reasons = {"empty": "gemini_empty_reply", "fixed_error": "gemini_fixed_error",
+                   "stopped": "gemini_response_stopped"}
+        with self.ledger_tx() as ledger:
+            dispatch = ledger["dispatches"].get(tid)
+            if not dispatch or dispatch.get("status") not in OUTBOX_RECEIPT_ALLOWED_STATUSES:
+                return
+            dispatch.update(status="failed", reason=reasons[quality], replyCompleteness=quality,
+                            partialMessage=message, updatedAt=now_iso())
+        self._archive_in_flight(tid, "failed")
+        self.log("in_flight_failed", tid, reasons[quality])
+
     def quarantine_invalid_outbox(self, path: Path, cfg: dict[str, Any], reason: str, task_id: str | None = None) -> None:
         if path.is_symlink():
             self.log("input_rejected", reason="symlink_input_rejected")
@@ -1602,7 +1711,9 @@ class Bridge:
         receipt_rel = f"sent/{task_id}.receipt.json"
         receipt_abs = self.root / receipt_rel
 
+        quality = reply_completeness(raw_data.get("captureChannel", "outbox_json"), raw_data["message"])
         payload_doc = {
+            "replyCompleteness": quality,
             "schemaVersion": 2,
             "taskId": task_id,
             "pairId": meta.get("pairId"),
@@ -1620,6 +1731,7 @@ class Bridge:
             payload_doc["target"] = raw_data["target"]
 
         receipt = {
+            "replyCompleteness": quality,
             "schemaVersion": 2,
             "taskId": task_id,
             "role": meta["roleLabel"],
@@ -1691,6 +1803,9 @@ class Bridge:
                 ld_snap = self.ledger()
             prev = ld_snap["tasks"].get(tid)
             dispatch = ld_snap["dispatches"].get(tid)
+            if dispatch and dispatch.get("reason") == INTAKE_CONFLICT:
+                pending.discard(tid)
+                continue
 
             # Cutpoint (b): already committed `sent` in ledger before unlink(sending)
             if isinstance(prev, dict) and prev.get("status") == "sent":
@@ -1961,7 +2076,10 @@ class Bridge:
 
         for tid in sorted(pending):
             with file_lock(self.root / ".ledger.lock"):
-                t_rec = self.ledger()["tasks"].get(tid, {})
+                snapshot = self.ledger()
+                t_rec = snapshot["tasks"].get(tid, {})
+                if snapshot["dispatches"].get(tid, {}).get("reason") == INTAKE_CONFLICT:
+                    continue
             if t_rec.get("status") != "sending":
                 continue
             adapter = t_rec.get("adapter") or "t3"
@@ -2045,16 +2163,142 @@ class Bridge:
         for tid in candidates:
             self.reconcile_direct_t3_one(tid, cfg)
 
+    def reconciled_snapshot(
+        self, cfg: dict[str, Any], task_id: str | None = None,
+        authorize: Callable[..., tuple[bool, str | None]] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Check only visible reservations and commit all changes once, in pairs → ledger order."""
+        with file_lock(self.root / ".pairs.lock"):
+            pairs = self.pairs()
+            with file_lock(self.root / ".ledger.lock"):
+                ledger = self.ledger()
+                changed = False
+                task_ids = (task_id,) if task_id is not None else ledger["dispatches"]
+                for tid in task_ids:
+                    dispatch = ledger["dispatches"].get(tid)
+                    if not isinstance(dispatch, dict) or not TASK_ID_RE.fullmatch(tid):
+                        continue
+                    if dispatch.get("status") != "queued" or dispatch.get("published") is not True:
+                        continue
+                    if authorize and not authorize(tid, pairs, ledger)[0]:
+                        continue
+                    if self._settle_published_locked(tid, dispatch, pairs, ledger, cfg):
+                        changed = True
+                if changed:
+                    self._save_ledger_locked(ledger)
+                return pairs, ledger
+
+    def _matches_request(
+        self, path: Path, tid: str, dispatch: dict[str, Any], pairs: dict[str, Any], cfg: dict[str, Any],
+    ) -> bool:
+        pair_id = dispatch.get("pairId")
+        if not isinstance(pair_id, str):
+            return False
+        valid, pair = self._verify_pair_continuity(pair_id, dispatch, pairs)
+        if not valid or not pair or pair.get("pairUid") != dispatch.get("pairUid"):
+            return False
+        adapter = pair_adapter(pair)
+        reply = dispatch.get("replyThreadId")
+        if dispatch.get("taskId", tid) != tid or dispatch.get("deliveryKind", "gemini_reply") != "gemini_reply":
+            return False
+        if dispatch.get("geminiTitle") != pair["geminiTitle"]:
+            return False
+        if dispatch.get("sourceT3ThreadId", pair.get("t3ThreadId")) != pair.get("t3ThreadId"):
+            return False
+        if adapter == "t3":
+            if not isinstance(reply, str) or reply not in _allowed_reply_targets_for_pair(pair, pairs):
+                return False
+        elif reply is not None:
+            return False
+
+        no_symlink(path)
+        before = path.lstat()
+        env = decode_json(read_bytes(path, cfg["max_inbox_bytes"], private=True))
+        after = path.lstat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            return False
+        if not isinstance(env, dict) or env.get("schemaVersion", 2) != 2:
+            return False
+        message = env.get("message")
+        return (
+            env.get("taskId") == tid and env.get("pairId") == pair_id
+            and env.get("geminiTitle", pair["geminiTitle"]) == pair["geminiTitle"]
+            and env.get("sourceT3ThreadId", pair.get("t3ThreadId")) == pair.get("t3ThreadId")
+            and env.get("pairUid", dispatch.get("pairUid")) == dispatch.get("pairUid")
+            and env.get("adapter", adapter) == adapter and env.get("replyThreadId") == reply
+            and isinstance(message, str) and bool(message.strip())
+            and sha256_text(message)[0] == dispatch.get("requestSha256")
+        )
+
+    def _has_delivery_evidence(self, tid: str) -> bool:
+        paths = [self.root / folder / f"{tid}.task.json" for folder in ("inbox/in_flight", "inbox/done")]
+        paths.extend(self.root / folder / f"{tid}.json" for folder in ("sending", "sent", "sent/payloads", "dedup"))
+        paths.append(self.root / "sent" / f"{tid}.receipt.json")
+        return any(os.path.lexists(path) for path in paths)
+
+    def _settle_published_locked(
+        self, tid: str, dispatch: dict[str, Any], pairs: dict[str, Any],
+        ledger: dict[str, Any], cfg: dict[str, Any],
+    ) -> bool:
+        """Called with both locks held. Never move evidence or infer delivery from a filename."""
+        inbox = self.root / "inbox"
+        failed = self.root / "failed" / f"{tid}.task.json"
+        task = ledger["tasks"].get(tid)
+        if task is None and os.path.lexists(inbox / failed.name) and not os.path.lexists(failed):
+            if not self._has_delivery_evidence(tid):
+                return False
+
+        if task and task.get("status") == "sent" and sent_matches_dispatch(tid, task, dispatch):
+            dispatch.update(status="completed", updatedAt=now_iso())
+            return True
+
+        stage = dispatch.get("stagingFile")
+        competing = [
+            inbox / failed.name, inbox / "in_flight" / failed.name, inbox / "done" / failed.name,
+            self.root / "outbox" / f"{tid}.json", self.root / "sending" / f"{tid}.json",
+            self.root / "failed" / f"{tid}.json", self.root / "sent" / f"{tid}.json",
+            self.root / "dedup" / f"{tid}.json",
+            self.root / "sent/payloads" / f"{tid}.json", self.root / "sent" / f"{tid}.receipt.json",
+        ]
+        try:
+            matched = task is None and self._matches_request(failed, tid, dispatch, pairs, cfg)
+            if stage is not None:
+                if not isinstance(stage, str) or Path(stage).name != stage or not stage.startswith(f"._stage.{tid}."):
+                    matched = False
+                else:
+                    competing.append(inbox / stage)
+            if matched:
+                # Ignore staging files for longer IDs sharing this prefix.
+                prefix = f"._stage.{tid}."
+                competing.extend(
+                    candidate for candidate in inbox.glob(f"{prefix}*.task.json")
+                    if "." not in candidate.name[len(prefix):-len(".task.json")]
+                )
+                for path in competing:
+                    no_symlink(path)
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    matched = False
+                    break
+        except (BridgeError, OSError, ValueError):
+            matched = False
+        if matched:
+            dispatch.update(status="failed", reason="quarantined_in_failed", updatedAt=now_iso())
+        else:
+            dispatch.update(status="unknown_timeout", reason=INTAKE_CONFLICT, updatedAt=now_iso())
+        return True
+
     def reconcile_staged_intake(self, cfg: dict[str, Any]) -> None:
         """Continuously publish committed reservations and sweep only dead, unreferenced staging files."""
         inbox_dir = self.root / "inbox"
-        with file_lock(self.root / ".ledger.lock"):
-            ld_snap = self.ledger()
-            unpublished = [
-                (tid, dict(d))
-                for tid, d in ld_snap["dispatches"].items()
-                if isinstance(d, dict) and d.get("status") == "queued" and d.get("published") is False
-            ]
+        pairs, ld_snap = self.reconciled_snapshot(cfg)
+        unpublished = [
+            (tid, dict(d))
+            for tid, d in ld_snap["dispatches"].items()
+            if isinstance(d, dict) and d.get("status") == "queued" and d.get("published") is False
+        ]
 
         def _mark_missing_if_truly_absent(tid: str, stage_path: Path | None, inbox_path: Path) -> None:
             in_fl_path = self.root / "inbox/in_flight" / f"{tid}.task.json"
@@ -2080,6 +2324,12 @@ class Bridge:
                 with self.ledger_tx(enforce_intake_cap=False) as ld:
                     cur = ld["dispatches"].get(tid)
                     if isinstance(cur, dict) and cur.get("status") == "queued" and cur.get("published") is False:
+                        if inbox_path.exists() and not self._has_delivery_evidence(tid) and tid not in ld["tasks"]:
+                            try:
+                                if not self._matches_request(inbox_path, tid, cur, pairs, cfg):
+                                    continue
+                            except (BridgeError, OSError, ValueError):
+                                continue
                         cur["published"] = True
                         cur["updatedAt"] = now_iso()
                 continue
@@ -2163,8 +2413,11 @@ class Bridge:
         for sp in sorted(inbox_dir.glob("._stage.*.task.json")):
             if sp.is_symlink() or not sp.is_file():
                 continue
+            staged_tid = sp.name[len("._stage."):-len(".task.json")].rpartition(".")[0]
             with file_lock(self.root / ".ledger.lock"):
                 ld_snap = self.ledger()
+                if ld_snap["dispatches"].get(staged_tid, {}).get("reason") == INTAKE_CONFLICT:
+                    continue
                 referenced = any(
                     isinstance(d, dict) and d.get("stagingFile") == sp.name
                     for d in ld_snap["dispatches"].values()
@@ -2182,6 +2435,8 @@ class Bridge:
                     continue  # Live producer holds lock; NEVER touch
                 with file_lock(self.root / ".ledger.lock"):
                     ld_snap = self.ledger()
+                    if ld_snap["dispatches"].get(staged_tid, {}).get("reason") == INTAKE_CONFLICT:
+                        continue
                     referenced2 = any(
                         isinstance(d, dict) and d.get("stagingFile") == sp.name
                         for d in ld_snap["dispatches"].values()
@@ -2258,7 +2513,8 @@ class Bridge:
                             if ld["dispatches"].get(tid, {}).get("status") == "dispatching":
                                 ld["dispatches"][tid].update(
                                     status="in_flight",
-                                    dispatchedMono=time.monotonic(),
+                                    dispatchedMono=cur_d.get("dispatchAttemptMono", time.monotonic()),
+                                    dispatchedAt=cur_d.get("dispatchAttemptAt") or now_iso(),
                                     updatedAt=now_iso(),
                                 )
                                 ld["dispatches"][tid].pop("dispatchUncertainReason", None)
@@ -2266,7 +2522,15 @@ class Bridge:
                         continue
                     resolved = True  # Verified window & sentinel definitely absent
 
-            if from_recover or resolved:
+            limit = _valid_max_wait_seconds(cur_d.get("maxWaitSeconds")) or cfg["max_task_wait_seconds"]
+            attempt = cur_d.get("dispatchAttemptMono")
+            now = time.monotonic()
+            if type(attempt) in (int, float) and attempt <= now:
+                elapsed = now - attempt
+            else:
+                started = parse_iso_utc(cur_d.get("dispatchAttemptAt")) or parse_iso_utc(cur_d.get("updatedAt"))
+                elapsed = time.time() - started.timestamp() if started else limit
+            if from_recover or resolved or elapsed >= limit:
                 inbox_src = self.root / "inbox" / f"{tid}.task.json"
                 if inbox_src.exists() and not inbox_src.is_symlink():
                     self.move(inbox_src, "failed")
@@ -2280,7 +2544,7 @@ class Bridge:
                             reason="dispatch_submit_outcome_unknown",
                             updatedAt=now_iso(),
                         )
-                self.notify("Gemini Task Dispatch Unknown", f"Task {tid} dispatch state is uncertain; manual check needed.", cfg["notifications"])
+                self.notify("Gemini Task Dispatch Unknown", f"任务 {tid} 提交结果不明，请人工核查，禁止重发。", cfg["notifications"])
                 self.log("unknown_timeout", tid, "dispatch_submit_outcome_unknown")
 
     def recover(self, cfg: dict[str, Any], probes: dict[str, Any] | None = None) -> None:
@@ -2293,6 +2557,11 @@ class Bridge:
         if path.name.startswith((".", "_")) or path.suffix != ".json" or path.is_symlink():
             return
         task_id = path.stem if TASK_ID_RE.fullmatch(path.stem) else None
+        if task_id:
+            with file_lock(self.root / ".ledger.lock"):
+                dispatch = self.ledger()["dispatches"].get(task_id, {})
+                if dispatch.get("reason") == INTAKE_CONFLICT or dispatch.get("published") is False:
+                    return
         try:
             raw = read_bytes(path, cfg["max_receipt_file_bytes"])
             data = decode_json(raw)
@@ -2308,7 +2577,9 @@ class Bridge:
             pairs_data = self.pairs()
             with file_lock(self.root / ".ledger.lock"):
                 ledger_data = self.ledger()
-            meta = self.validate_outbox_receipt(data, path.name, cfg, pairs_data, ledger_data)
+            meta = self.validate_outbox_receipt(
+                data, path.name, cfg, pairs_data, ledger_data, allow_empty_dispatch=True,
+            )
             task_id = meta["taskId"]
         except (BridgeError, OSError) as exc:
             with file_lock(self.root / ".ledger.lock"):
@@ -2318,6 +2589,12 @@ class Bridge:
             )
             return
 
+        channel = data.get("captureChannel", "outbox_json")
+        quality = reply_completeness(channel, data["message"])
+        if task_id in ledger_data["dispatches"] and quality in ("empty", "fixed_error"):
+            self._fail_reply(task_id, quality, data["message"])
+            self.move(path, "failed")
+            return
         claimed = self.move(path, "sending")
         digest, byte_len = sha256_text(data["message"])
         adapter_name = meta["adapter"]
@@ -2334,7 +2611,8 @@ class Bridge:
                 "target": meta["targetTag"],
                 "resolvedThreadId": meta.get("resolvedThreadId"),
                 "payloadRelPath": payload_rel,
-                "captureChannel": data.get("captureChannel", "outbox_json"),
+                "captureChannel": channel,
+                "replyCompleteness": reply_completeness(channel, data["message"]),
                 "unregisteredReceipt": bool(meta.get("unregisteredReceipt")),
                 "messageSha256": digest,
                 "messageBytes": byte_len,
@@ -2430,6 +2708,8 @@ class Bridge:
         return result
 
     def _enter_needs_attention(self, tid: str, gem_title: str, d_rec: dict[str, Any], cfg: dict[str, Any], card_mode: bool = False) -> None:
+        if d_rec.get("status") == "needs_attention" and d_rec.get("notifiedAttention"):
+            return
         with self.ledger_tx() as ld:
             cur = ld["dispatches"].setdefault(tid, {})
             already_notified = bool(cur.get("notifiedAttention"))
@@ -2547,6 +2827,9 @@ class Bridge:
                         "baselineChunks": [],
                         "baselineUnknown": True,
                     }
+                    legacy_limit = _valid_max_wait_seconds(task.get("maxWaitSeconds"))
+                    if legacy_limit is not None:
+                        ld["dispatches"][tid]["maxWaitSeconds"] = legacy_limit
                     self.log("legacy_in_flight_hydrated", tid, pairId=pid_name)
 
     def _capture_partial_reply(self, tid: str, d_rec: dict[str, Any], probes: dict[str, Any], cfg: dict[str, Any]) -> str | None:
@@ -2602,6 +2885,8 @@ class Bridge:
             file_tid = path.name[:-len(".task.json")] if path.name.endswith(".task.json") else None
             if not isinstance(file_tid, str) or not TASK_ID_RE.fullmatch(file_tid):
                 self.move(path, "failed")
+                continue
+            if ledger_snap["dispatches"].get(file_tid, {}).get("reason") == INTAKE_CONFLICT:
                 continue
             try:
                 task = decode_json(read_bytes(path, in_flight_limit))
@@ -2680,12 +2965,14 @@ class Bridge:
             d_rec = ledger_snap["dispatches"].get(tid, {})
             disp_mono = d_rec.get("dispatchedMono")
             # Also handle daemon restarts where dispatchedMono wasn't from current boot
-            if not isinstance(disp_mono, (int, float)) or disp_mono > now_mono:
+            if not isinstance(disp_mono, (int, float)) or isinstance(disp_mono, bool) or disp_mono > now_mono:
+                started = parse_iso_utc(d_rec.get("dispatchedAt"))
+                elapsed = max(0.0, time.time() - started.timestamp()) if started else 0.0
+                disp_mono = now_mono - elapsed
                 with self.ledger_tx() as ld:
                     cur_d = ld["dispatches"].get(tid)
                     if isinstance(cur_d, dict) and "status" in cur_d and "pairId" in cur_d:
-                        cur_d["dispatchedMono"] = now_mono
-                disp_mono = now_mono
+                        cur_d["dispatchedMono"] = disp_mono
             wait_limit = _valid_max_wait_seconds(d_rec.get("maxWaitSeconds")) or cfg["max_task_wait_seconds"]
             if (now_mono - disp_mono) > wait_limit:
                 reason = (
@@ -2800,7 +3087,7 @@ class Bridge:
                 if reply_mode == "outbox":
                     continue
 
-            disp_mono = float(d_rec.get("dispatchedMono") or now_mono)
+            disp_mono = float(d_rec.get("dispatchedMono", now_mono))
             if (now_mono - disp_mono) < 4.0:
                 continue
 
@@ -2861,31 +3148,36 @@ class Bridge:
                 has_start_boundary = (start_marker in poll_text_str) or any(start_marker in c for c in poll_chunks_list)
                 if not (has_start_boundary and has_sentinel):
                     continue
+            if not reply_text and not (has_sentinel or stopped):
+                if d_rec.get("stableCount"):
+                    with self.ledger_tx() as ledger:
+                        ledger["dispatches"][tid].update(stableSinceMono=None, stableCount=0)
+                continue
             if not reply_text:
-                if stopped:
-                    # Gemini shows "you stopped this response" and nothing else: fail now instead of
-                    # waiting for the timeout or delivering UI labels as the reply.
-                    if path is not None and path.exists() and not path.is_symlink():
-                        self.move(path, "failed")
-                    with self.ledger_tx() as ld:
-                        ld["dispatches"].setdefault(tid, {}).update(
-                            status="failed", reason="gemini_response_stopped", updatedAt=now_iso()
-                        )
-                    self.log("in_flight_failed", tid, "gemini_response_stopped", pairId=pid_name)
+                self._fail_reply(tid, "stopped" if stopped else "empty", reply_text)
                 continue
             base_len = int(d_rec.get("baselineTextLen") or 0)
             cur_total_len = len(str(poll.get("text") or ""))
-            if not has_sentinel and cur_total_len <= base_len + 8:
+            fixed_error = FIXED_REPLY_ERROR.fullmatch(reply_text) is not None
+            if not has_sentinel and not fixed_error and cur_total_len <= base_len + 8:
                 continue
 
-            prev_len = d_rec.get("lastPollLen")
+            channel = "ax_capture_stable"
+            if has_sentinel:
+                channel = "ax_capture_sentinel"
+            elif stopped:
+                channel = "ax_capture_stopped"
+            digest = channel + ":" + reply_flags["digest"]
             stable_since = d_rec.get("stableSinceMono")
             stable_count = int(d_rec.get("stableCount") or 0)
             cur_len = len(reply_text)
-            if prev_len == cur_len and stable_since is not None and stable_since <= now_mono:
+            if d_rec.get("lastPollDigest") == digest and stable_since is not None and stable_since <= now_mono:
                 stable_count += 1
                 elapsed_stable = now_mono - float(stable_since)
                 if stable_count >= 2 or (has_sentinel and elapsed_stable >= 0.5):
+                    if fixed_error:
+                        self._fail_reply(tid, "fixed_error", reply_text)
+                        continue
                     label = pair.get("label") or pid_name
                     if adapter_name == "local":
                         msg = reply_text
@@ -2895,11 +3187,7 @@ class Bridge:
                     receipt_payload: dict[str, Any] = {
                         "taskId": tid,
                         "pairId": pid_name,
-                        "captureChannel": (
-                            "ax_capture_sentinel" if has_sentinel
-                            else "ax_capture_stopped" if stopped
-                            else "ax_capture_stable"
-                        ),
+                        "captureChannel": channel,
                         "message": msg,
                     }
                     if d_rec.get("pairUid") is not None:
@@ -2907,7 +3195,8 @@ class Bridge:
                     atomic_json(self.root / "outbox" / f"{tid}.json", receipt_payload)
                     with self.ledger_tx() as ld:
                         ld["dispatches"].setdefault(tid, {}).update(
-                            status="captured_to_outbox", updatedAt=now_iso()
+                            status="captured_to_outbox", updatedAt=now_iso(),
+                            captureChannel=channel, replyCompleteness=reply_completeness(channel, msg),
                         )
                     self.log("ax_captured", tid, receipt_payload["captureChannel"], pairId=pid_name)
                     continue
@@ -2915,6 +3204,7 @@ class Bridge:
                 with self.ledger_tx() as ld:
                     ld["dispatches"].setdefault(tid, {}).update(
                         lastPollLen=cur_len,
+                        lastPollDigest=digest,
                         stableSinceMono=now_mono,
                         stableCount=1,
                         updatedAt=now_iso(),
@@ -2926,27 +3216,85 @@ class Bridge:
             if TASK_ID_RE.fullmatch(cand):
                 tid = cand
                 from_filename = True
-        self.move(path, "failed")
         if tid and TASK_ID_RE.fullmatch(tid):
             with self.ledger_tx(enforce_intake_cap=False) as ld:
+                if path.is_symlink() or not path.is_file():
+                    return
                 existing = ld["dispatches"].get(tid)
-                if from_filename:
-                    if isinstance(existing, dict) and existing.get("status") == "queued":
-                        existing.update(status="failed", reason=reason, updatedAt=now_iso())
-                elif existing is None or (isinstance(existing, dict) and existing.get("status") == "queued"):
+                if existing and existing.get("status") == "in_flight" and from_filename:
+                    self.move(path, "failed")
+                    self.log("inbox_task_rejected", tid, reason)
+                    return
+                if existing and (existing.get("status") != "queued" or existing.get("published") is False):
+                    return
+                if (tid in ld["tasks"] or self._has_delivery_evidence(tid)
+                        or os.path.lexists(self.root / "outbox" / f"{tid}.json")
+                        or os.path.lexists(self.root / "failed" / path.name)):
+                    return
+                self.move(path, "failed")
+                if existing is not None or not from_filename:
                     rec = ld["dispatches"].setdefault(tid, {})
                     rec.update(status="failed", reason=reason, updatedAt=now_iso())
+        elif not path.is_symlink() and path.is_file():
+            self.move(path, "failed")
+        else:
+            return
         self.log("inbox_task_rejected", tid, reason)
 
+    def _verify_before_submit_locked(
+        self, path: Path, task: dict[str, Any], pair: dict[str, Any], expected: dict[str, Any] | None,
+        ledger: dict[str, Any], cfg: dict[str, Any],
+    ) -> None:
+        """Check the same request before recording intent and again after reopening the chat."""
+        tid = task["taskId"]
+        if ledger["dispatches"].get(tid) != expected or self.pairs()["pairs"].get(task["pairId"]) != pair:
+            raise BridgeError("dispatch_state_raced")
+        if expected and expected.get("published") is False:
+            raise BridgeError("dispatch_state_raced")
+        if tid in ledger["tasks"] or os.path.lexists(self.root / "failed" / path.name):
+            raise BridgeError("dispatch_state_raced")
+        if self._has_delivery_evidence(tid) or os.path.lexists(self.root / "outbox" / f"{tid}.json"):
+            raise BridgeError("dispatch_state_raced")
+        if decode_json(read_bytes(path, cfg["max_inbox_bytes"])) != task:
+            raise BridgeError("dispatch_state_raced")
+
     def process_inbox(self, cfg: dict[str, Any], probes: dict[str, Any]) -> None:
+        _, snapshot = self.reconciled_snapshot(cfg)
         if cfg["global_mode"] != "hybrid":
             return
         inbox_files = [
-            p for p in sorted((self.root / "inbox").glob("*.task.json"))
+            p for p in (self.root / "inbox").glob("*.task.json")
             if not p.name.startswith((".", "_")) and not p.is_symlink() and p.is_file()
         ]
         if not inbox_files:
             return
+
+        # Ledger insertion order breaks ties between submissions in the same millisecond.
+        dispatches = snapshot["dispatches"]
+        positions = {tid: index for index, tid in enumerate(dispatches)}
+        unpublished = {}
+        for tid, record in dispatches.items():
+            if isinstance(record, dict) and record.get("status") == "queued" and record.get("published") is False:
+                unpublished.setdefault(record.get("pairId"), positions[tid])
+
+        def submission_order(path: Path) -> tuple[float, int, int, str]:
+            tid = path.name[:-len(".task.json")]
+            record = dispatches.get(tid)
+            try:
+                if record is None:
+                    record = decode_json(read_bytes(path, cfg["max_inbox_bytes"]))
+                created = parse_iso_utc(record.get("createdAt")) if isinstance(record, dict) else None
+                modified = path.stat().st_mtime_ns
+                timestamp = created.timestamp() if created else (modified // 1_000_000) / 1000
+            except (BridgeError, OSError, ValueError, OverflowError):
+                return float("inf"), 0, 0, path.name
+            position = positions.get(tid, -1)
+            if isinstance(record, dict) and "legacyQueuedPairUid" in record:
+                position = -1
+            return timestamp, position, modified, path.name
+
+        inbox_files.sort(key=submission_order)
+        seen_pairs: set[str] = set()
 
         if not probes.get("axTrusted"):
             if not self._ax_missing_notified:
@@ -2969,16 +3317,18 @@ class Bridge:
 
         pid = probes.get("geminiPid")
         drv = self.ax()
+        unavailable = None
         if not probes.get("geminiRunning") or not pid or drv is None:
-            self.log("dispatch_waiting", reason="gemini_not_running")
-            return
-        if probes.get("geminiResponsive") is False or drv.is_frontmost(pid):
+            unavailable = "gemini_not_running"
+        elif drv.is_frontmost(pid):
+            unavailable = "gemini_frontmost"
+        elif probes.get("geminiResponsive") is False:
             return
 
         pairs_data = self.pairs()
         active_by_pair = self._active_in_flight_by_pair()
         try:
-            conv_info = drv.list_conversations(pid)
+            conv_info = {} if unavailable else drv.list_conversations(pid)
         except Exception:
             conv_info = {"conversations": []}
         badge_by_title = {
@@ -2992,7 +3342,6 @@ class Bridge:
             if isinstance(p, dict) and badge_by_title.get(p.get("geminiTitle")) == "in_progress"
         }
         max_parallel = cfg.get("max_parallel_tasks", 1)
-        now_mono = time.monotonic()
 
         for path in inbox_files:
             if self.stop:
@@ -3018,6 +3367,10 @@ class Bridge:
                 ):
                     raise BridgeError("invalid_inbox_task")
                 tid = file_tid
+            except FileNotFoundError:
+                if file_tid:
+                    self.reconciled_snapshot(cfg, file_tid)
+                continue
             except (BridgeError, OSError) as exc:
                 self._reject_inbox_task(
                     path,
@@ -3052,11 +3405,17 @@ class Bridge:
                 if d_rec.get("status") != "queued":
                     # Never re-submit tasks already in dispatching / in_flight / terminal state
                     continue
+                if "legacyQueuedPairUid" in d_rec and (
+                    d_rec.get("sourceT3ThreadId") != pair.get("t3ThreadId")
+                    or reply_tid not in _allowed_reply_targets_for_pair(pair, pairs_data)
+                ):
+                    self._reject_inbox_task(path, tid, "legacy_envelope_unauthorized")
+                    continue
                 req_sha = sha256_text(msg)[0]
                 if (
                     d_rec.get("pairId") != pid_name
                     or d_rec.get("adapter", "t3") != adapter_name
-                    or d_rec.get("pairUid") != pair.get("pairUid")
+                    or d_rec.get("legacyQueuedPairUid", d_rec.get("pairUid")) != pair.get("pairUid")
                     or d_rec.get("geminiTitle") != pair["geminiTitle"]
                     or d_rec.get("replyThreadId") != reply_tid
                     or (d_rec.get("requestSha256") is not None and d_rec.get("requestSha256") != req_sha)
@@ -3071,19 +3430,59 @@ class Bridge:
 
             if resolve_effective_route(cfg, pair) != "gemini":
                 continue
-            if pid_name in active_by_pair:
+            # A live producer may still hold the earlier reservation's staging file.
+            if pid_name in unpublished and positions.get(tid, -1) > unpublished[pid_name]:
+                self._record_poll_wait(tid, "previous_task")
                 continue
+            if pid_name in seen_pairs or pid_name in active_by_pair:
+                self._record_poll_wait(tid, "previous_task")
+                continue
+            seen_pairs.add(pid_name)
             if badge_by_title.get(pair["geminiTitle"]) == "in_progress":
+                self._record_poll_wait(tid, "window_busy")
                 continue
             # One Gemini window serves every pair: by default run one task at a time so the
             # bridge never switches chats or types while another chat is still generating.
             if len(set(active_by_pair) | badge_busy_pairs) >= max_parallel:
+                self._record_poll_wait(tid, "window_busy")
                 continue
 
-            cd = self._dispatch_cooldown.get(tid)
-            if cd and now_mono < cd[0]:
-                continue
+            if d_rec is None:
+                # Give legacy tasks durable retry state without granting a new pair's MCP identity.
+                try:
+                    with file_lock(self.root / ".pairs.lock"), self.ledger_tx(enforce_intake_cap=True) as ledger:
+                        self._verify_before_submit_locked(path, task, pair, None, ledger, cfg)
+                        created = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+                        d_rec = {
+                            "status": "queued", "published": True, "deliveryKind": "gemini_reply",
+                            "pairId": pid_name, "pairUid": None, "legacyQueuedPairUid": pair.get("pairUid"),
+                            "adapter": adapter_name, "sourceT3ThreadId": pair.get("t3ThreadId"),
+                            "geminiTitle": pair["geminiTitle"], "replyThreadId": reply_tid,
+                            "requestSha256": sha256_text(msg)[0], "updatedAt": now_iso(),
+                            "createdAt": task.get("createdAt") or created.isoformat(timespec="milliseconds"),
+                        }
+                        legacy_limit = _valid_max_wait_seconds(task.get("maxWaitSeconds"))
+                        if legacy_limit is not None:
+                            d_rec["maxWaitSeconds"] = legacy_limit
+                        ledger["dispatches"][tid] = d_rec
+                except (BridgeError, OSError) as exc:
+                    self.log("dispatch_blocked", tid, str(exc), pairId=pid_name)
+                    continue
 
+            retry_at = parse_iso_utc(d_rec.get("nextCheckAt"))
+            if unavailable == "gemini_frontmost":
+                self._record_poll_wait(tid, unavailable)
+                continue
+            if retry_at and retry_at > datetime.datetime.now(datetime.timezone.utc):
+                if d_rec.get("pollWait"):
+                    self._record_poll_wait(tid, None)
+                continue
+            if badge_by_title.get(pair["geminiTitle"]) == "needs_attention":
+                self._record_cooldown(tid, "confirmation_before_submit", cfg)
+                continue
+            if unavailable:
+                self._record_cooldown(tid, unavailable, cfg)
+                continue
             gem_title = pair["geminiTitle"]
 
             # Step A: probe window & capture bounded baseline under .gemini_ui.lock
@@ -3102,33 +3501,27 @@ class Bridge:
                 if poll_a.get("window_title") != gem_title:
                     self._record_cooldown(tid, "title_verification_failed", cfg)
                     continue
-                if poll_a.get("busy") or poll_a.get("confirmation_card"):
+                if poll_a.get("confirmation_card"):
+                    self._record_cooldown(tid, "confirmation_before_submit", cfg)
+                    continue
+                if poll_a.get("busy"):
+                    self._record_cooldown(tid, "window_busy", cfg)
                     continue
                 base_chunks = bound_baseline_chunks(poll_a.get("chunks") or [])
                 base_text_len = len(str(poll_a.get("text") or ""))
 
             # Step B: persist transitional `dispatching` intent & verify 28 MiB intake cap BEFORE AX submit
-            had_prior_dispatch = d_rec is not None
-            prior_dispatch_copy = dict(d_rec) if d_rec is not None else None
+            prior_dispatch_copy = dict(d_rec)
             try:
-                with self.ledger_tx(enforce_intake_cap=True) as ld:
-                    cur_d = ld["dispatches"].get(tid)
-                    if cur_d is not None and cur_d.get("status") != "queued":
-                        raise BridgeError("dispatch_state_raced")
-                    rec = ld["dispatches"].setdefault(tid, {
-                        "pairId": pid_name,
-                        "pairUid": None,  # Legacy unreserved v2.0 envelope must never inherit a newer pairUid
-                        "adapter": adapter_name,
-                        "deliveryKind": "gemini_reply",
-                        "sourceT3ThreadId": pair.get("t3ThreadId") if adapter_name == "t3" else None,
-                        "geminiTitle": gem_title,
-                        "replyThreadId": reply_tid,
-                        "requestSha256": sha256_text(msg)[0],
-                        "createdAt": task.get("createdAt") or now_iso(),
-                    })
+                with file_lock(self.root / ".pairs.lock"), self.ledger_tx(enforce_intake_cap=True) as ld:
+                    self._verify_before_submit_locked(path, task, pair, d_rec, ld, cfg)
+                    rec = ld["dispatches"][tid]
+                    rec.pop("legacyQueuedPairUid", None)
                     task_max_wait = _valid_max_wait_seconds(task.get("maxWaitSeconds"))
                     if task_max_wait is not None and "maxWaitSeconds" not in rec:
                         rec["maxWaitSeconds"] = task_max_wait
+                    for key in RETRY_FIELDS:
+                        rec.pop(key, None)
                     rec.update(
                         status="dispatching",
                         replyMode=task.get("replyMode") or pair.get("replyMode", "auto"),
@@ -3144,7 +3537,8 @@ class Bridge:
                         lastPollLen=None,
                         notifiedAttention=False,
                     )
-            except BridgeError as exc:
+            except (BridgeError, OSError) as exc:
+                self.reconciled_snapshot(cfg, tid)
                 self.log("dispatch_blocked", tid, str(exc), pairId=pid_name)
                 continue
 
@@ -3172,7 +3566,7 @@ class Bridge:
                             sub_reason = "title_verification_failed"
                         elif poll_c.get("busy") or poll_c.get("confirmation_card"):
                             reverted_before_submit = True
-                            sub_reason = "window_busy_or_confirmation_card"
+                            sub_reason = "confirmation_before_submit" if poll_c.get("confirmation_card") else "window_busy"
                         else:
                             framed = build_framed_prompt(
                                 task_id=tid,
@@ -3182,18 +3576,29 @@ class Bridge:
                                 outbox_path=self.root / "outbox" / f"{tid}.json",
                                 adapter=adapter_name,
                             )
-                            ok_sub, sub_reason = drv.write_prompt_and_submit(pid, framed)
+                            # The request can move while the conversation is being reopened.
+                            try:
+                                with file_lock(self.root / ".pairs.lock"), file_lock(self.root / ".ledger.lock"):
+                                    self._verify_before_submit_locked(path, task, pair, rec, self.ledger(), cfg)
+                            except (BridgeError, OSError):
+                                reverted_before_submit = True
+                                sub_reason = "dispatch_state_raced"
+                            else:
+                                try:
+                                    ok_sub, sub_reason = drv.write_prompt_and_submit(pid, framed)
+                                except Exception:
+                                    # The driver may have raised after AXPress.
+                                    sub_reason = "submit_outcome_unknown"
 
             if reverted_before_submit or (not ok_sub and sub_reason in PRE_SUBMIT_REVERT_REASONS):
                 with self.ledger_tx(enforce_intake_cap=False) as ld:
                     cur = ld["dispatches"].get(tid)
-                    if isinstance(cur, dict) and cur.get("status") == "dispatching":
-                        if had_prior_dispatch and prior_dispatch_copy is not None:
-                            ld["dispatches"][tid] = prior_dispatch_copy
-                            ld["dispatches"][tid]["updatedAt"] = now_iso()
-                        else:
-                            ld["dispatches"].pop(tid, None)
-                if sub_reason != "window_busy_or_confirmation_card":
+                    if cur == rec:
+                        ld["dispatches"][tid] = prior_dispatch_copy
+                        prior_dispatch_copy["updatedAt"] = now_iso()
+                if sub_reason == "dispatch_state_raced":
+                    self.reconciled_snapshot(cfg, tid)
+                else:
                     self._record_cooldown(tid, sub_reason, cfg)
                 continue
 
@@ -3208,7 +3613,6 @@ class Bridge:
                 self.log("dispatch_uncertain", tid, sub_reason, pairId=pid_name)
                 continue
 
-            self._dispatch_cooldown.pop(tid, None)
             if path.exists() and not path.is_symlink():
                 self.move(path, "inbox/in_flight")
             active_by_pair[pid_name] = tid
@@ -3232,12 +3636,39 @@ class Bridge:
                         self.move(in_fl, "inbox/done")
             self.log("dispatched_to_gemini", tid, sub_reason, pairId=pid_name)
 
+    def _record_poll_wait(self, task_id: str, reason: str | None) -> None:
+        with file_lock(self.root / ".ledger.lock"):
+            ledger = self.ledger()
+            record = ledger["dispatches"].get(task_id)
+            if not record or record.get("status") != "queued" or record.get("pollWait") == reason:
+                return
+            if reason:
+                record["pollWait"] = reason
+            else:
+                record.pop("pollWait", None)
+            self._save_ledger_locked(ledger)
+
     def _record_cooldown(self, task_id: str, reason: str, cfg: dict[str, Any]) -> None:
-        prev = self._dispatch_cooldown.get(task_id)
-        fails = (prev[1] + 1) if prev else 1
-        delay = min(60.0, 5.0 * fails)
-        self._dispatch_cooldown[task_id] = (time.monotonic() + delay, fails, reason)
-        if not prev or prev[2] != reason:
+        if reason == "gemini_frontmost":
+            self._record_poll_wait(task_id, reason)
+            return
+        with self.ledger_tx() as ledger:
+            record = ledger["dispatches"].get(task_id)
+            if not record or record.get("status") != "queued":
+                return
+            previous_reason = record.get("lastRetryReason")
+            record.pop("pollWait", None)
+            fails = record.get("retryCount", 0) + 1
+            delay = min(60, 5 * fails)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            record.setdefault("retrySince", now.isoformat())
+            record.update(
+                lastRetryReason=reason,
+                retryCount=fails,
+                nextCheckAt=(now + datetime.timedelta(seconds=delay)).isoformat(),
+                updatedAt=now.isoformat(),
+            )
+        if previous_reason != reason:
             self.log("dispatch_deferred", task_id, reason, attempt=fails)
         if fails == 3:
             self.notify("T3-Gemini Dispatch Deferred", f"Task {task_id} could not locate or submit to Gemini ({reason}).", cfg["notifications"])
@@ -3692,9 +4123,19 @@ class Bridge:
         t_rec = ld["tasks"].get(task_id)
         d_rec = ld["dispatches"].get(task_id)
 
+        if d_rec and d_rec.get("published") is True and d_rec.get("status") == "queued":
+            _, ld = self.reconciled_snapshot(cfg, task_id)
+            t_rec = ld["tasks"].get(task_id)
+            d_rec = ld["dispatches"].get(task_id)
+        if d_rec and d_rec.get("reason") == INTAKE_CONFLICT:
+            raise BridgeError(INTAKE_CONFLICT)
         if d_rec and d_rec.get("status") in ("direct_t3", "direct_t3_sending"):
             raise BridgeError("direct_t3_has_no_gemini_reply")
         if not t_rec or t_rec.get("status") != "sent":
+            if d_rec and d_rec.get("status") == "failed" and d_rec.get("replyCompleteness") in ("fixed_error", "empty", "stopped"):
+                return {"ok": False, "taskId": task_id, "pairId": d_rec.get("pairId"),
+                        "status": "failed", "reason": d_rec.get("reason"),
+                        "message": d_rec.get("partialMessage", ""), **task_details(d_rec)}
             if d_rec and d_rec.get("status") in ("failed", "timed_out", "unknown_timeout"):
                 raise BridgeError(f"task_not_completed:{d_rec['status']}")
             raise BridgeError("task_not_completed")
@@ -3733,7 +4174,7 @@ class Bridge:
         if "accepted" in obj and "message" not in obj:
             raise BridgeError("archived_payload_corrupted")
         msg = obj.get("message")
-        if not isinstance(msg, str) or not msg.strip():
+        if not isinstance(msg, str):
             raise BridgeError("archived_payload_corrupted")
 
         expected_pair = t_rec.get("pairId") or (d_rec.get("pairId") if isinstance(d_rec, dict) else None)
@@ -3744,15 +4185,21 @@ class Bridge:
             raise BridgeError("archived_payload_corrupted")
 
         digest, byte_len = sha256_text(msg)
-        expected_sha = t_rec.get("messageSha256") or (t_rec.get("receipt") or {}).get("messageSha256")
+        receipt = t_rec.get("receipt")
+        if not isinstance(receipt, dict):
+            receipt = {}
+        expected_sha = t_rec.get("messageSha256") or receipt.get("messageSha256")
         if isinstance(expected_sha, str) and digest != expected_sha:
             raise BridgeError("archived_payload_corrupted")
-        expected_bytes = t_rec.get("messageBytes") or (t_rec.get("receipt") or {}).get("messageBytes")
+        expected_bytes = t_rec.get("messageBytes", receipt.get("messageBytes"))
         if isinstance(expected_bytes, int) and byte_len != expected_bytes:
             raise BridgeError("archived_payload_corrupted")
 
+        if not msg.strip() and not isinstance(expected_sha, str):
+            raise BridgeError("archived_payload_corrupted")
+        details = reply_details(t_rec, obj)
         return {
-            "ok": True,
+            "ok": details["replyCompleteness"] not in ("fixed_error", "empty"),
             "taskId": task_id,
             "pairId": expected_pair,
             "pairUid": expected_uid,
@@ -3761,15 +4208,14 @@ class Bridge:
             "messageBytes": byte_len,
             "messageSha256": digest,
             "payloadFile": str(target_path),
-            "receipt": t_rec.get("receipt"),
+            **details,
         }
 
     def get_task_status(self, task_id: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
             raise BridgeError("invalid_task_id")
         cfg_eff = cfg or self.config()
-        with file_lock(self.root / ".ledger.lock"):
-            ld = self.ledger()
+        _, ld = self.reconciled_snapshot(cfg_eff, task_id)
         t_rec = ld["tasks"].get(task_id)
         d_rec = ld["dispatches"].get(task_id)
 
@@ -3782,6 +4228,8 @@ class Bridge:
 
         base: dict[str, Any] = {"ok": True, "taskId": task_id}
         if isinstance(d_rec, dict):
+            if d_rec.get("status") not in ("direct_t3", "direct_t3_sending"):
+                base["maxWaitSeconds"] = _valid_max_wait_seconds(d_rec.get("maxWaitSeconds")) or cfg_eff["max_task_wait_seconds"]
             base.update({
                 "pairId": d_rec.get("pairId"),
                 "pairUid": d_rec.get("pairUid"),
@@ -3798,6 +4246,14 @@ class Bridge:
                 "replyThreadId": t_rec.get("resolvedThreadId"),
             })
 
+        if isinstance(d_rec, dict) and d_rec.get("reason") == INTAKE_CONFLICT:
+            base.update(
+                status="unknown_timeout", terminal=True, hasReply=False,
+                reason=INTAKE_CONFLICT, updatedAt=d_rec.get("updatedAt"),
+                fix=error_catalog.describe(INTAKE_CONFLICT)["fix"],
+            )
+            return base
+
         # Terminal states take strict precedence
         if isinstance(t_rec, dict):
             ts = t_rec.get("status")
@@ -3807,9 +4263,22 @@ class Bridge:
                     "terminal": True,
                     "deliveryKind": "gemini_reply",
                     "hasReply": True,
-                    "receipt": t_rec.get("receipt"),
+                    **reply_details(t_rec),
                     "updatedAt": t_rec.get("updatedAt"),
                 })
+                if base["replyCompleteness"] in ("legacy", "empty", "fixed_error") or not (
+                    isinstance(t_rec.get("receipt"), dict) and isinstance(t_rec["receipt"].get("replyCompleteness"), str)
+                ):
+                    try:
+                        archived = self.read_task_payload(task_id)
+                    except BridgeError:
+                        pass
+                    else:
+                        base.update(task_details(archived), receipt=archived["receipt"])
+                        if not archived["ok"]:
+                            reason = "gemini_empty_reply" if archived["replyCompleteness"] == "empty" else "gemini_fixed_error"
+                            base.update(status="failed", reason=reason, hasReply=False,
+                                        partialMessage=archived["message"])
                 return base
             if ts in ("failed", "unknown_timeout"):
                 base.update({
@@ -3833,6 +4302,10 @@ class Bridge:
                 })
                 return base
             if ds in ("completed", "timed_out", "failed", "unknown_timeout"):
+                if d_rec.get("reason") == "dispatch_submit_outcome_unknown":
+                    base["fix"] = "请人工核查 Gemini 会话，禁止重发。"
+                    if d_rec.get("dispatchUncertainReason"):
+                        base["dispatchUncertainReason"] = d_rec["dispatchUncertainReason"]
                 base.update({
                     "status": ds,
                     "terminal": True,
@@ -3840,18 +4313,23 @@ class Bridge:
                     "hasReply": ds == "completed",
                     "updatedAt": d_rec.get("updatedAt"),
                 })
+                if d_rec.get("replyCompleteness"):
+                    base["replyCompleteness"] = d_rec["replyCompleteness"]
                 if isinstance(d_rec.get("partialMessage"), str):
                     base["partialMessage"] = d_rec["partialMessage"]
                 return base
 
         # Active states
         if isinstance(t_rec, dict) and t_rec.get("status") == "sending":
+            base.update(task_details(t_rec))
             base.update({"status": "sending", "terminal": False, "hasReply": False, "updatedAt": t_rec.get("updatedAt")})
             return base
         if (self.root / "sending" / f"{task_id}.json").exists():
             base.update({"status": "sending", "terminal": False, "hasReply": False})
             return base
         if (self.root / "outbox" / f"{task_id}.json").exists() or (isinstance(d_rec, dict) and d_rec.get("status") == "captured_to_outbox"):
+            if isinstance(d_rec, dict) and d_rec.get("status") == "captured_to_outbox":
+                base.update(task_details(d_rec))
             base.update({"status": "captured_to_outbox", "terminal": False, "hasReply": False})
             return base
         if isinstance(d_rec, dict):
@@ -3860,6 +4338,35 @@ class Bridge:
                 health = self.read_health()
                 if isinstance(health, dict) and health.get("geminiResponsive") is False:
                     base["blockedReason"] = "gemini_not_responding"
+                elif isinstance(health, dict) and health.get("geminiRunning") is False and ds in ("queued", "in_flight"):
+                    base["blockedReason"] = "gemini_not_running"
+            if ds in ("queued", "needs_attention", "dispatching") or base.get("blockedReason"):
+                since = d_rec.get("dispatchAttemptAt") if ds == "dispatching" else d_rec.get("updatedAt")
+                if ds == "queued":
+                    since = d_rec.get("retrySince") or d_rec.get("createdAt")
+                started = parse_iso_utc(since)
+                base["waitedSeconds"] = max(0, int(time.time() - started.timestamp())) if started else 0
+            if ds == "queued" and d_rec.get("pollWait"):
+                base.setdefault("blockedReason", d_rec["pollWait"])
+            if ds == "queued" and d_rec.get("lastRetryReason"):
+                base["lastRetryReason"] = d_rec["lastRetryReason"]
+                next_check = parse_iso_utc(d_rec.get("nextCheckAt"))
+                if next_check and next_check.timestamp() > time.time():
+                    recovered = d_rec["lastRetryReason"] == "gemini_not_running" and (
+                        isinstance(health, dict) and health.get("geminiRunning") is True
+                    )
+                    if not recovered:
+                        base.setdefault("blockedReason", d_rec["lastRetryReason"])
+                    base["nextCheckAt"] = d_rec["nextCheckAt"]
+            if ds == "needs_attention":
+                base.setdefault("blockedReason", "manual_confirmation_required")
+            if base.get("blockedReason") and "nextCheckAt" not in base:
+                next_poll = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+                    seconds=cfg_eff["poll_interval_seconds"]
+                )
+                base["nextCheckAt"] = next_poll.isoformat()
+            if ds == "dispatching" and d_rec.get("dispatchUncertainReason"):
+                base["dispatchUncertainReason"] = d_rec["dispatchUncertainReason"]
             if ds in ("direct_t3_sending", "needs_attention", "in_flight", "dispatching"):
                 base.update({"status": ds, "terminal": False, "hasReply": False, "updatedAt": d_rec.get("updatedAt")})
                 return base
@@ -3868,12 +4375,19 @@ class Bridge:
                 base.update({"status": "queued", "terminal": False, "hasReply": False, "pausedByGlobalMode": paused, "updatedAt": d_rec.get("updatedAt")})
                 return base
 
-        if (self.root / "inbox/in_flight" / f"{task_id}.task.json").exists():
-            base.update({"status": "in_flight", "terminal": False, "hasReply": False})
-            return base
-        if (self.root / "inbox" / f"{task_id}.task.json").exists():
-            base.update({"status": "queued", "terminal": False, "hasReply": False, "pausedByGlobalMode": cfg_eff.get("global_mode") == "t3_only"})
-            return base
+        for folder in ("inbox/in_flight", "inbox"):
+            path = self.root / folder / f"{task_id}.task.json"
+            if path.is_file() and not path.is_symlink():
+                try:
+                    envelope = decode_json(read_bytes(path, cfg_eff["max_inbox_bytes"]))
+                except (BridgeError, OSError):
+                    envelope = {}
+                limit = _valid_max_wait_seconds(envelope.get("maxWaitSeconds")) if isinstance(envelope, dict) else None
+                base["maxWaitSeconds"] = limit or cfg_eff["max_task_wait_seconds"]
+                base.update(status="in_flight", terminal=False, hasReply=False)
+                if folder == "inbox":
+                    base.update(status="queued", pausedByGlobalMode=cfg_eff.get("global_mode") == "t3_only")
+                return base
         if (self.root / "failed" / f"{task_id}.task.json").exists() or (self.root / "failed" / f"{task_id}.json").exists():
             base.update({"status": "failed", "terminal": True, "hasReply": False, "reason": "quarantined_in_failed"})
             return base
@@ -3927,6 +4441,7 @@ class Bridge:
                             "status": "sent",
                             "message": None,
                             "receipt": st.get("receipt"),
+                            **task_details(st),
                             "payloadStatus": payload_err,
                         }
                     return 2, {
@@ -3946,6 +4461,7 @@ class Bridge:
                     "taskId": task_id,
                     "pairId": st.get("pairId"),
                     "status": "sent",
+                    **task_details(st),
                     "message": payload_msg,
                     "receipt": st.get("receipt"),
                 }
@@ -3973,7 +4489,10 @@ class Bridge:
                     "status": cur,
                     "reason": st.get("reason"),
                 }
-                if st.get("partialMessage"):
+                out_err.update(task_details(st))
+                if st.get("fix"):
+                    out_err["fix"] = st["fix"]
+                if isinstance(st.get("partialMessage"), str):
                     out_err["partialMessage"] = st["partialMessage"]
                 return 2, out_err
 
@@ -3987,6 +4506,7 @@ class Bridge:
                     "geminiTitle": st.get("geminiTitle"),
                     "status": "needs_attention",
                     "attentionEpisode": st.get("attentionEpisode", 0),
+                    **task_details(st),
                     "reason": "manual_confirmation_required",
                 }
 
@@ -4023,8 +4543,7 @@ class Bridge:
             "status": last_status.get("status", "wait_timeout"),
             "reason": "wait_timeout",
         }
-        if last_status.get("blockedReason"):
-            out_wait["blockedReason"] = last_status["blockedReason"]
+        out_wait.update(task_details(last_status))
         return 1, out_wait
 
 
@@ -4209,8 +4728,7 @@ def cmd_status(bridge: Bridge, as_json: bool) -> int:
     }
     try:
         cfg = bridge.config()
-        pairs_data = bridge.pairs()
-        ledger_data = bridge.ledger()
+        pairs_data, ledger_data = bridge.reconciled_snapshot(cfg)
         in_flight = bridge._active_in_flight_by_pair()
         pair_summary = []
         for pid, p in sorted(pairs_data["pairs"].items()):
@@ -4483,7 +5001,7 @@ def cmd_task(bridge: Bridge, args: argparse.Namespace) -> int:
     if args.task_cmd == "read":
         out = bridge.read_task_payload(args.task_id)
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        return 0 if out["ok"] else 2
     raise BridgeError("unknown_task_subcommand")
 
 

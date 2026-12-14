@@ -4,6 +4,14 @@ from __future__ import annotations
 import os
 
 CATALOG: dict[str, dict[str, tuple[str, str]]] = {
+    "intake_conflict_manual_review_required_no_retry": {
+        "zh": ("排队记录与请求文件或回执冲突，已停止等待。", "请人工核查任务编号、配对和回执，禁止重发。"),
+        "en": ("Queue and delivery records conflict. Waiting has stopped.", "Check the task ID, pair and receipt manually. Do not resend."),
+    },
+    "quarantined_in_failed": {
+        "zh": ("任务文件已移入 failed 目录。", "请按任务编号检查原件和日志。"),
+        "en": ("The task file was moved to failed/.", "Check the original file and logs for this task ID."),
+    },
     "ax_not_trusted": {
         "zh": (
             "后台服务尚未获得 macOS 辅助功能权限。",
